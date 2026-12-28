@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import os
 
-# Agent names used for dispatch (the token server asks LiveKit to start both).
+# Agent names used for dispatch (the token server asks LiveKit to start the first two).
 CALLER_AGENT_NAME = "callback-caller"
 INSURER_AGENT_NAME = "callback-insurer"
+# The bot that plays the rep when no person is free (insurer/rep_bot.py).
+REP_AGENT_NAME = "callback-rep"
 
 # Fixed participant identities in the room.
 CALLER_IDENTITY = "caller-agent"
@@ -21,7 +23,7 @@ REP_IDENTITY = "rep"
 LINE_STATE_ATTR = "line.state"
 STATE_MENU = "menu"  # the phone menu is talking and taking key presses
 STATE_HOLD = "hold"  # hold music or silence
-STATE_LIVE = "live"  # the human rep is on the line
+STATE_LIVE = "live"  # the rep (a person or the bot) is on the line
 LINE_STATES = (STATE_MENU, STATE_HOLD, STATE_LIVE)
 
 # The rep page calls these RPC methods on the insurer line.

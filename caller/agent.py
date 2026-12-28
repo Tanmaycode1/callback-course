@@ -24,7 +24,10 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
+import time
+from collections.abc import AsyncIterable
 from pathlib import Path
 from typing import Any
 
@@ -37,15 +40,21 @@ from dotenv import load_dotenv  # noqa: E402
 from livekit import rtc  # noqa: E402
 from livekit.agents import (  # noqa: E402
     Agent,
+    APIConnectOptions,
     AgentServer,
     AgentSession,
     ConversationItemAddedEvent,
     JobContext,
     JobRequest,
+    ModelSettings,
     RunContext,
+    SessionConnectOptions,
+    StopResponse,
     ToolResult,
+    UserStateChangedEvent,
     cli,
     function_tool,
+    llm,
     room_io,
 )
 from livekit.agents.beta.workflows.utils import DtmfEvent, dtmf_event_to_code  # noqa: E402
@@ -75,7 +84,7 @@ CLAIM_FILE = ROOT / "tests" / "claims" / "claim-001.json"
 
 # LiveKit Inference model strings, so only the LiveKit keys are needed.
 STT_MODEL = os.getenv("CALLER_STT") or "deepgram/nova-3"
-LLM_MODEL = os.getenv("CALLER_LLM") or "openai/gpt-4.1"
+LLM_MODEL = os.getenv("CALLER_LLM") or "google/gemini-2.5-flash"
 TTS_MODEL = os.getenv("CALLER_TTS") or "rime/coda:astra"
 
 # signal = mute and deafen the agent while the line is not live. off = no gate.
@@ -83,6 +92,37 @@ HOLD_GATE = (os.getenv("HOLD_GATE") or "signal").strip().lower()
 
 # Same gap between keys as livekit.agents.beta.tools.send_dtmf.
 KEY_GAP_S = 0.3
+
+# A recorded menu pauses between options ("For a new claim, press 1. ... For
+# an existing claim, press 2."). With the normal 0.5 s end-of-turn wait the
+# agent took the first option for the whole menu and pressed a key too early.
+# So while the line is a menu, wait longer before deciding the menu has finished.
+MENU_ENDPOINTING = {"min_delay": 2.0, "max_delay": 4.0}
+# press_keys refuses a press unless the menu has been quiet for this long. The
+# time is counted from the voice detector's "stopped speaking" event, which
+# itself comes about half a second after the sound stops.
+MENU_QUIET_S = 1.0
+
+# With the hold gate on, the agent's ears are off while on hold. The words the
+# rep said just before the hold ("please hold while I check") can reach the
+# agent only when its ears come back on. A turn that ends this soon after a
+# hold is that old sentence, so it gets no answer.
+STALE_AFTER_HOLD_S = 2.0
+
+# A reply that is only a stage direction, like "(silent)", "<silent/>" or
+# "(waiting for the menu)". The model writes these when it means to say
+# nothing. They are dropped before text-to-speech, so they are never spoken.
+NOT_SPEECH = re.compile(r"\s*(\(.*\)|\[.*\]|<.*>|\*.*\*|silent|silence)[\s.]*", re.IGNORECASE | re.DOTALL)
+# Hold back this much of a reply before deciding it is real speech.
+NOT_SPEECH_MAX_CHARS = 60
+
+# Speech-to-text runs over one long-lived connection. On a slow link it can
+# drop, and reconnecting can be refused for some seconds. The library gives up
+# after 3 tries, which ends the call, so try for longer.
+CONNECT_OPTIONS = SessionConnectOptions(
+    stt_conn_options=APIConnectOptions(max_retry=10, retry_interval=3.0, timeout=10.0, liveness_timeout=15.0),
+    max_unrecoverable_errors=6,
+)
 
 OFFER_REPLY = (
     "Not accepted. You cannot accept offers. This needs the user's decision. "
@@ -121,12 +161,16 @@ Your goal: {claim["what_the_patient_wants"]}
 
 # Phone menu
 - The call starts with a recorded menu. Do not talk to it.
-- Wait until the menu has listed its options, then press keys with `press_keys`.
+- Listen to the whole list of options before you press anything. Never press a key after hearing only the first option.
+- When the list has finished, pick the option that fits a refused claim and press it with `press_keys`.
+- If `press_keys` says the menu is still talking, wait for the menu to finish and press then.
 - When it asks for a number, send all the digits in one `press_keys` call and end with # if it asks for the pound key.
 
 # On hold
 - If you hear hold music, or a recorded message that asks you to wait, say nothing at all.
 - Speak again only when a person talks to you.
+- To say nothing, reply with only this: (silent)
+  It is never spoken. Use it for the menu and for hold as well.
 
 # Facts
 - You may only state facts that are in the claim file below, or that the rep told you in this call.
@@ -135,6 +179,7 @@ Your goal: {claim["what_the_patient_wants"]}
 
 # Reference numbers
 - When the rep reads out a reference number, call `note_reference` with it.
+- If the rep spells it with words, like "E as in Echo" or "Sierra Foxtrot", the word is right: take the first letter of the word, even if the single letter sounded different.
 - Then read it back one character at a time and ask if it is correct.
 - When the rep says it is correct, call `save_reference`. If the rep corrects it, call `note_reference` again with the corrected number and read it back again.
 - Before the call ends, ask for the rep's name and a reference number for this call.
@@ -160,6 +205,13 @@ class CallerAgent(Agent):
         self._disclosed = False
         # The reference number waiting to be read back and confirmed.
         self._pending: dict[str, Any] | None = None
+        # For the press_keys guard: is the line making sound, and when did it stop.
+        self._line_talking = False
+        self._line_quiet_since = time.monotonic()
+        # The session's normal end-of-turn wait, read when the session has started.
+        self._live_endpointing: dict[str, Any] | None = None
+        # Set when the line comes back from hold (see STALE_AFTER_HOLD_S).
+        self._back_from_hold_at: float | None = None
 
     # -- line state: menu, hold or live -----------------------------------------
 
@@ -168,6 +220,7 @@ class CallerAgent(Agent):
         if state not in LINE_STATES:
             return
         session = self.session
+        previous = self._line_state
         self._line_state = state
         self._recorder.set_line_state(state)
         live = state == STATE_LIVE
@@ -180,11 +233,26 @@ class CallerAgent(Agent):
         # and to the insurer line (menu, hold audio) the rest of the time.
         session.room_io.set_participant(REP_IDENTITY if live else INSURER_IDENTITY)
 
+        # Wait longer for the end of a turn while a menu is talking (see MENU_ENDPOINTING).
+        if self._live_endpointing is None:
+            current = session.options.endpointing
+            self._live_endpointing = {k: current[k] for k in ("min_delay", "max_delay")}
+        session.update_options(
+            endpointing_opts=MENU_ENDPOINTING if state == STATE_MENU else self._live_endpointing
+        )
+
         if HOLD_GATE == "signal":
             # Menu: it must hear the menu but may not speak (it presses keys).
             # Hold: it neither hears nor speaks, so no reply is ever generated.
             session.input.set_audio_enabled(state != STATE_HOLD)
             session.output.set_audio_enabled(live)
+            if state == STATE_HOLD or previous == STATE_HOLD:
+                # Forget a half-heard sentence from before the hold, and stop
+                # any reply to it that is still being made.
+                session.clear_user_turn()
+                session.interrupt(force=True)
+            if live and previous == STATE_HOLD:
+                self._back_from_hold_at = time.monotonic()
 
         if live and not self._disclosed:
             self._disclosed = True
@@ -198,6 +266,55 @@ class CallerAgent(Agent):
                     self._recorder.event("disclosure_cut_short", speech_id=handle.id)
 
             handle.add_done_callback(_done)
+
+    def on_user_state(self, ev: UserStateChangedEvent) -> None:
+        """Track whether the other side is making sound. Used by the press_keys guard."""
+        talking = ev.new_state == "speaking"
+        if self._line_talking and not talking:
+            self._line_quiet_since = time.monotonic()
+        self._line_talking = talking
+
+    async def on_user_turn_completed(
+        self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
+    ) -> None:
+        back = self._back_from_hold_at
+        if back is not None and time.monotonic() - back < STALE_AFTER_HOLD_S:
+            self._recorder.event("stale_turn_dropped", text=new_message.text_content or "")
+            raise StopResponse()
+
+    async def llm_node(
+        self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
+    ) -> AsyncIterable[llm.ChatChunk | str]:
+        """The normal LLM step, but a reply that is only "(silent)" is dropped.
+
+        The start of each reply is held back until it is clear that it is real
+        speech. A tool call is passed on at once.
+        """
+        held: list[Any] = []
+        text = ""
+        deciding = True
+        async for chunk in Agent.default.llm_node(self, chat_ctx, tools, model_settings):
+            if not deciding:
+                yield chunk
+                continue
+            delta = None if isinstance(chunk, str) else getattr(chunk, "delta", None)
+            text += chunk if isinstance(chunk, str) else ((delta.content or "") if delta else "")
+            held.append(chunk)
+            if len(text) > NOT_SPEECH_MAX_CHARS or (delta is not None and delta.tool_calls):
+                deciding = False
+                for item in held:
+                    yield item
+                held = []
+        if deciding:
+            if text.strip() and NOT_SPEECH.fullmatch(text):
+                self._recorder.event("not_speech_dropped", text=text.strip())
+                # Keep chunks without text (token counts), drop the words.
+                held = [
+                    c for c in held
+                    if not isinstance(c, str) and not (getattr(c, "delta", None) and c.delta.content)
+                ]
+            for item in held:
+                yield item
 
     def on_item(self, ev: ConversationItemAddedEvent) -> None:
         """Track the read-back and the confirmation of a pending reference number."""
@@ -226,6 +343,19 @@ class CallerAgent(Agent):
         if self._line_state != STATE_MENU:
             self._recorder.event("keypress_blocked", keys=keys)
             return ToolResult("Not sent. There is no phone menu on the line now.")
+        quiet_for = time.monotonic() - self._line_quiet_since
+        if self._line_talking or quiet_for < MENU_QUIET_S:
+            # The menu is still listing options. A key now would answer half a menu.
+            self._recorder.event(
+                "keypress_blocked",
+                keys=keys,
+                why="menu_still_talking",
+                quiet_for=None if self._line_talking else round(quiet_for, 2),
+            )
+            return ToolResult(
+                "Not sent. The menu is still talking. Say nothing, wait until it has "
+                "finished listing every option, then press."
+            )
 
         local = self._room.local_participant
         for key in keys:
@@ -338,6 +468,7 @@ async def entrypoint(ctx: JobContext) -> None:
         stt=STT_MODEL,
         llm=LLM_MODEL,
         tts=TTS_MODEL,
+        conn_options=CONNECT_OPTIONS,
         # Off on purpose. In 1.9.7 ivr_detection=True starts IVRActivity
         # (voice/ivr/ivr_activity.py), which calls generate_reply() after 5 s of
         # silence and when it hears a repeating prompt. That would make the agent
@@ -348,6 +479,7 @@ async def entrypoint(ctx: JobContext) -> None:
     agent = CallerAgent(claim=claim, recorder=recorder, room=ctx.room)
     recorder.attach(session)
     session.on("conversation_item_added", agent.on_item)
+    session.on("user_state_changed", agent.on_user_state)
 
     async def _on_shutdown() -> None:
         recorder.close()
