@@ -1,6 +1,6 @@
 # Callback course: check 1
 
-**Nothing here has been run yet.** The code compiles and was written against the livekit-agents 1.9.7 source, but no call has been made with it. Expect to fix things on the first live run.
+**What has been run:** full calls on LiveKit Cloud on 29 Dec 2026, with a bot playing the rep. No person has played the rep for a full call yet. The measured numbers, and what failed, are in [CHECK1_RESULTS.md](CHECK1_RESULTS.md).
 
 Check 1 asks: can the agent hold a real argument? It must get through a phone menu, stay silent on hold, and argue with a person for five minutes. We measure how fast it answers and how often it gets a reference number wrong.
 
@@ -15,6 +15,7 @@ One LiveKit room, three participants:
 | The caller | `caller/` | The voice agent. It calls for the patient. |
 | The insurer's phone line | `insurer/` | Speaks the menu, takes key presses, plays hold music. |
 | The rep (you) | `insurer/rep/` | A web page. You talk through your mic, pick up, and put the caller on hold. |
+| The rep (a bot) | `insurer/rep_bot.py` | Takes the rep's seat when no person is free. See "Run a call with the bot rep". |
 
 The insurer is made up. It is called Brindlemere Health, and the name is set in one place, `insurer/brand.py`. The patient and the claim are invented too. They are in `tests/claims/claim-001.json`.
 
@@ -22,6 +23,7 @@ The insurer is made up. It is called Brindlemere Health, and the name is set in 
 
 - Python 3.10 to 3.15.
 - A LiveKit Cloud project. The agents use LiveKit Inference for speech-to-text, the LLM and text-to-speech, so you need no other keys. LiveKit Inference is not part of a self-hosted LiveKit server.
+- No card is needed on the LiveKit project. The default LLM is `google/gemini-2.5-flash`, which works without one. OpenAI models answer 403 "model not allowed" until the project has a card.
 - Headphones, so the agent does not hear itself through your mic.
 
 ## Install
@@ -60,7 +62,7 @@ LIVEKIT_API_SECRET=
 
 Leave the rest empty to use the defaults.
 
-## Run
+## Run a call with you as the rep
 
 Open three terminals in the repo folder. Run `source .venv/bin/activate` in each.
 
@@ -90,6 +92,41 @@ Then:
 7. Click **Put on hold** and **Pick up** a few times.
 8. Click **End call**.
 
+## Run a call with the bot rep
+
+No browser and no person. One command starts the three agents, makes a room, runs the call, records it and stops everything:
+
+```bash
+python tests/run_call.py --start-agents
+```
+
+A call takes about 8 minutes. It prints the run folder when it ends. The recording is `runs/<timestamp>/call.wav`, with all three voices in one file.
+
+What the bot rep does, every call:
+
+- leaves the caller on hold for 30 to 45 seconds, then picks up
+- refuses, says the refusal is final, says it cannot talk to an AI, and denies things it said
+- puts the caller on hold twice more "to check with a supervisor", 20 to 30 seconds each
+- makes both offers from the claim file
+- reads out a new reference number five to seven times, sometimes fast
+- hangs up after about six minutes of talk
+
+The script is in code, in `insurer/rep_bot.py`. An LLM only words the lines. The reference numbers are made and logged by code, in the same log the rep page writes, so the scorer works the same way for a person and for the bot.
+
+The bot does not run speech-to-text. It reads the caption text that the caller agent publishes for its own speech. A LiveKit project without a card allows only 2 speech-to-text connections at a time, and the caller needs both when it reconnects. The caller gets no help from this: it still has to hear the bot's voice.
+
+Other ways to run it:
+
+```bash
+python tests/run_call.py --start-agents --hold-gate off     # no hold gate, see below
+python tests/run_call.py --start-agents --pong-timeout 10   # for a slow or unsteady link
+python tests/run_call.py                                    # the agents already run in three terminals
+```
+
+For the last one, run `python insurer/rep_bot.py dev` in a third terminal instead of the rep page.
+
+If a call dies with "STT concurrent connection limit reached", wait five minutes and run it again. Connections that were cut, not closed, count against the limit for a few minutes.
+
 ## Score
 
 Each call is saved to `runs/<timestamp>/`. The rep page's log is saved to `runs/rep/<room>.jsonl`.
@@ -116,13 +153,14 @@ Read `runs/<timestamp>/transcript.txt` as well. The scorer cannot tell you wheth
 
 Both are set in `.env`.
 
-**`KEYPRESS_TRANSPORT=dtmf|data`** (default `dtmf`). With `dtmf`, the agent sends real DTMF key presses. In the SDK these are data packets, and nothing in the Python code limits them to phone participants, but we have not seen them arrive between two non-phone participants. Test this first. If the menu never reacts, set `data` in `.env` and restart terminals 1 and 2. Key presses then go as a normal data message.
+**`KEYPRESS_TRANSPORT=dtmf|data`** (default `dtmf`). With `dtmf`, the agent sends real DTMF key presses. In our calls they arrived between the caller and the phone line, though neither is a phone participant. If the menu never reacts for you, set `data` in `.env` and restart terminals 1 and 2. Key presses then go as a normal data message.
 
-**`HOLD_GATE=signal|off`** (default `signal`). The phone line tells the room when it is on hold. With `signal`, the caller's code turns its own audio off while on hold, so it cannot speak. That proves the gate works, not that the model knows when to be quiet. Set `off` to remove the gate and measure what the model does by itself when it hears hold music and "please stay on the line". A real phone line has no such signal, so run both.
+**`HOLD_GATE=signal|off`** (default `signal`). The phone line tells the room when it is on hold. With `signal`, the caller's code turns its own voice off while on hold and throws away what it hears, so it cannot speak. That proves the gate works, not that the model knows when to be quiet. Set `off` to remove the gate and measure what the model does by itself when it hears hold music and "please stay on the line". A real phone line has no such signal, so run both.
 
 ## Rules the caller follows in code
 
 - It says it is an AI, and who it is calling for, as the first thing a person hears.
+- It waits for the phone menu to finish before it presses a key. `press_keys` refuses a press while the menu is still talking.
 - It stays silent on hold (see `HOLD_GATE` above).
 - It saves a reference number only after it read the number back and the other side answered.
 - It cannot accept an offer. The `accept_offer` tool only records the offer and says the user must decide.
@@ -132,8 +170,8 @@ Both are set in `.env`.
 
 ```
 caller/     the voice agent and its call recorder
-insurer/    the phone line, plus rep/ with the web page and token server
-tests/      the claim file and the scorer
+insurer/    the phone line, the bot rep, plus rep/ with the web page and token server
+tests/      the claim file, the scorer and the bot-rep call launcher
 case/       empty for now (a later part)
 runs/       call records (not committed)
 ```
