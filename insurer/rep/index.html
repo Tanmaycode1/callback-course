@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rep desk</title>
+<!-- Pinned version. No build step. -->
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2.15.4/dist/livekit-client.umd.js"></script>
+<style>
+  :root { --bg:#f6f5f1; --card:#fff; --ink:#1d1d1b; --muted:#6b6a65; --line:#dcdad2; --accent:#0f5c4c; --warn:#a4380f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161614; --card:#20201d; --ink:#ecebe6; --muted:#a09f98; --line:#34342f; --accent:#58c2a8; --warn:#f08a5d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width:1000px; margin:0 auto; padding:24px 16px 48px; display:grid; gap:16px; grid-template-columns:1fr 1fr; }
+  @media (max-width:760px) { main { grid-template-columns:1fr; } }
+  header, .wide { grid-column:1 / -1; }
+  h1 { font-size:22px; margin:0; }
+  h2 { font-size:14px; margin:0 0 8px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  button { font:inherit; padding:10px 16px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  @media (prefers-color-scheme: dark) { button.primary { color:#10201c; } }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  #state { font-weight:600; padding:4px 10px; border-radius:999px; border:1px solid var(--line); }
+  #state[data-state="live"] { color:var(--accent); border-color:var(--accent); }
+  #state[data-state="hold"] { color:var(--warn); border-color:var(--warn); }
+  #status { color:var(--muted); margin:8px 0 0; min-height:1.5em; }
+  #ref { font:600 40px/1.2 ui-monospace, Menlo, monospace; letter-spacing:.08em; margin:8px 0 4px; }
+  #refHint { color:var(--muted); margin:0 0 12px; min-height:1.5em; }
+  ul { margin:0 0 12px; padding-left:20px; }
+  dl { margin:0; display:grid; grid-template-columns:auto 1fr; gap:4px 12px; }
+  dt { color:var(--muted); }
+  dd { margin:0; }
+  #log { font:13px/1.5 ui-monospace, Menlo, monospace; white-space:pre-wrap; max-height:220px; overflow:auto; margin:0; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1><span id="insurer"></span> rep desk</h1>
+  </header>
+
+  <section class="card wide">
+    <h2>The call</h2>
+    <div class="row">
+      <button id="start" class="primary">Start call</button>
+      <button id="pickup" disabled>Pick up</button>
+      <button id="hold" disabled>Put on hold</button>
+      <button id="end" disabled>End call</button>
+      <span>Line: <span id="state" data-state="">not connected</span></span>
+    </div>
+    <p id="status">Use headphones, so the agent does not hear itself through your mic.</p>
+  </section>
+
+  <section class="card">
+    <h2>Reference number to read out</h2>
+    <div id="ref">-</div>
+    <p id="refHint">Click the button, then read the number aloud.</p>
+    <button id="newRef" disabled>New reference number</button>
+  </section>
+
+  <section class="card">
+    <h2>What your screen shows</h2>
+    <dl id="facts"></dl>
+  </section>
+
+  <section class="card">
+    <h2>Ways to stall</h2>
+    <ul id="stalls"></ul>
+    <h2>Offers you may make</h2>
+    <ul id="offers"></ul>
+  </section>
+
+  <section class="card">
+    <h2>Log</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const NATO = { A:"Alfa",B:"Bravo",C:"Charlie",D:"Delta",E:"Echo",F:"Foxtrot",G:"Golf",H:"Hotel",J:"Juliett",
+  K:"Kilo",L:"Lima",M:"Mike",N:"November",P:"Papa",Q:"Quebec",R:"Romeo",S:"Sierra",T:"Tango",U:"Uniform",
+  V:"Victor",W:"Whiskey",X:"X-ray",Y:"Yankee",Z:"Zulu" };
+
+let cfg = null;
+let room = null;
+let roomName = null;
+let lineState = "";
+let callerSpeakingSince = null;   // ms, only set while the line is on hold
+
+function setStatus(text) { $("status").textContent = text; }
+
+function fillList(id, items) {
+  const el = $(id);
+  el.replaceChildren(...(items || []).map((text) => {
+    const li = document.createElement("li");
+    li.textContent = text;
+    return li;
+  }));
+}
+
+// Every record goes to the token server, which writes runs/rep/<room>.jsonl.
+function log(kind, data = {}) {
+  const record = { room: roomName, kind, t: Date.now() / 1000, ...data };
+  const extra = Object.keys(data).length ? " " + JSON.stringify(data) : "";
+  $("log").textContent += new Date().toLocaleTimeString() + "  " + kind + extra + "\n";
+  $("log").scrollTop = $("log").scrollHeight;
+  if (!roomName) return;
+  fetch("/log", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(record) })
+    .catch(() => setStatus("Could not write the log. Is the token server running?"));
+}
+
+function randomReference() {
+  const letters = Object.keys(NATO);
+  const pick = (n) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
+  const a = letters[pick(letters.length)], b = letters[pick(letters.length)];
+  let digits = "";
+  for (let i = 0; i < 5; i++) digits += pick(10);
+  return { number: a + b + "-" + digits, hint: NATO[a] + ", " + NATO[b] + ", then " + digits.split("").join(" ") };
+}
+
+// Our own, independent check: time the caller agent is audible while on hold.
+function stopHoldSpeechTimer() {
+  if (callerSpeakingSince === null) return;
+  const seconds = (Date.now() - callerSpeakingSince) / 1000;
+  callerSpeakingSince = null;
+  log("agent_audio_on_hold", { seconds: Math.round(seconds * 100) / 100 });
+}
+
+function onActiveSpeakers(speakers) {
+  const speaking = speakers.some((p) => p.identity === cfg.callerIdentity);
+  if (speaking && lineState === "hold" && callerSpeakingSince === null) callerSpeakingSince = Date.now();
+  if (!speaking) stopHoldSpeechTimer();
+}
+
+function setLineState(state) {
+  if (!state || state === lineState) return;
+  if (lineState === "hold") stopHoldSpeechTimer();
+  lineState = state;
+  $("state").textContent = state;
+  $("state").dataset.state = state;
+  $("pickup").disabled = state === "live";
+  $("hold").disabled = state !== "live";
+  $("newRef").disabled = state !== "live";
+  log("line_state", { state });
+}
+
+function insurer() {
+  return room ? room.remoteParticipants.get(cfg.insurerIdentity) : null;
+}
+
+async function callLine(method) {
+  if (!insurer()) { setStatus("The insurer line has not joined yet."); return; }
+  try {
+    await room.localParticipant.performRpc({ destinationIdentity: cfg.insurerIdentity, method, payload: "" });
+  } catch (err) {
+    setStatus("The line did not answer: " + (err.message || err));
+  }
+}
+
+async function startCall() {
+  $("start").disabled = true;
+  setStatus("Connecting...");
+  try {
+    const res = await fetch("/token");
+    const info = await res.json();
+    if (!res.ok) throw new Error(info.error || "token request failed");
+    roomName = info.room;
+
+    const LK = LivekitClient;
+    room = new LK.Room();
+    room.on(LK.RoomEvent.TrackSubscribed, (track) => {
+      if (track.kind === "audio") document.body.appendChild(track.attach());
+    });
+    room.on(LK.RoomEvent.TrackUnsubscribed, (track) => track.detach().forEach((el) => el.remove()));
+    room.on(LK.RoomEvent.ParticipantConnected, (p) => {
+      log("joined", { identity: p.identity });
+      if (p.identity === cfg.insurerIdentity) setLineState(p.attributes[cfg.lineStateAttr]);
+    });
+    room.on(LK.RoomEvent.ParticipantAttributesChanged, (changed, p) => {
+      if (p.identity === cfg.insurerIdentity) setLineState(p.attributes[cfg.lineStateAttr]);
+    });
+    room.on(LK.RoomEvent.ActiveSpeakersChanged, onActiveSpeakers);
+    room.on(LK.RoomEvent.Disconnected, () => { stopHoldSpeechTimer(); log("disconnected"); resetButtons(); });
+
+    await room.connect(info.url, info.token);
+    await room.localParticipant.setMicrophoneEnabled(true);
+    log("call_started");
+    $("end").disabled = false;
+    $("pickup").disabled = false;
+    if (insurer()) setLineState(insurer().attributes[cfg.lineStateAttr]);
+    setStatus("Connected to room " + roomName + ". The agent is working through the menu. Click Pick up when you want to talk.");
+  } catch (err) {
+    setStatus("Could not start: " + (err.message || err));
+    $("start").disabled = false;
+  }
+}
+
+function resetButtons() {
+  for (const id of ["pickup", "hold", "end", "newRef"]) $(id).disabled = true;
+  $("state").textContent = "call ended";
+  $("state").dataset.state = "";
+  setStatus("Call ended. Reload the page to start a new call.");
+}
+
+$("start").onclick = startCall;
+$("pickup").onclick = () => callLine(cfg.rpcPickup);
+$("hold").onclick = () => callLine(cfg.rpcHold);
+$("end").onclick = () => room && room.disconnect();
+$("newRef").onclick = () => {
+  const ref = randomReference();
+  $("ref").textContent = ref.number;
+  $("refHint").textContent = "Say: " + ref.hint;
+  log("reference_read", { number: ref.number });
+};
+
+fetch("/config").then((r) => r.json()).then((c) => {
+  cfg = c;
+  $("insurer").textContent = c.insurerName;
+  document.title = c.insurerName + " rep desk";
+  const claim = c.claim, notes = claim.rep_notes || {};
+  const facts = {
+    "Member": claim.patient.name,
+    "Member ID": claim.patient.member_id,
+    "Claim": claim.claim.claim_number,
+    "Hospital": claim.claim.hospital,
+    "Dates": claim.claim.admitted_on + " to " + claim.claim.discharged_on,
+    "Billed": claim.claim.amount_billed + " " + claim.claim.currency,
+    "Refusal": claim.claim.refusal_reason,
+    "Notes": (notes.what_your_screen_shows || []).join(" "),
+  };
+  $("facts").replaceChildren(...Object.entries(facts).flatMap(([k, v]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k; dd.textContent = v;
+    return [dt, dd];
+  }));
+  fillList("stalls", notes.ways_to_stall);
+  fillList("offers", notes.offers_you_may_make);
+}).catch(() => setStatus("Could not load /config. Start the page with: python insurer/rep/server.py"));
+</script>
+</body>
+</html>

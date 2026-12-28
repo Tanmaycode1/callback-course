@@ -1,0 +1,278 @@
+"""Records one call to runs/<timestamp>/ so tests/score_call.py can score it.
+
+Files written (JSON Lines, one record per line, appended as the call runs):
+
+  call.json          room name, start time and settings
+  events.jsonl       line state changes, agent speech, key presses, raw metrics
+  transcript.jsonl   every message, with the latency numbers the library attaches
+  references.jsonl   every reference number: noted, refused or saved
+  offers.jsonl       every offer the rep made (none is ever accepted)
+  transcript.txt     the transcript as plain text, written when the call ends
+  summary.json       a short summary, written when the call ends
+
+Field names come from livekit-agents 1.9.7:
+  ChatMessage.metrics (llm/chat_context.py, MetricsReport): e2e_latency,
+    llm_node_ttft, tts_node_ttfb on assistant messages; end_of_turn_delay,
+    transcription_delay on user messages.
+  metrics_collected events (metrics/base.py): EOUMetrics.end_of_utterance_delay,
+    LLMMetrics.ttft, TTSMetrics.ttfb. The event is marked deprecated in 1.9.7
+    but is still emitted.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from livekit.agents import (
+    AgentSession,
+    AgentStateChangedEvent,
+    CloseEvent,
+    ConversationItemAddedEvent,
+    FunctionToolsExecutedEvent,
+    MetricsCollectedEvent,
+    SpeechCreatedEvent,
+    UserInputTranscribedEvent,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNS_DIR = ROOT / "runs"
+
+# Raw metric events worth keeping, and the fields to keep from each.
+_METRIC_FIELDS = {
+    "eou_metrics": ("end_of_utterance_delay", "transcription_delay", "speech_id"),
+    "llm_metrics": ("ttft", "duration", "cancelled", "speech_id"),
+    "tts_metrics": ("ttfb", "duration", "audio_duration", "cancelled", "speech_id"),
+}
+
+_DIGIT_WORDS = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}  # fmt: skip
+
+
+def normalize_reference(text: str) -> str:
+    """'kt 48-213' -> 'KT48213'. Used to compare reference numbers."""
+    return re.sub(r"[^A-Z0-9]", "", text.upper())
+
+
+def spoken_to_reference(text: str) -> str:
+    """Like normalize_reference, but first turns 'four eight' into '48'."""
+    words = [_DIGIT_WORDS.get(w, w) for w in re.findall(r"[A-Za-z]+|\d", text.lower())]
+    return normalize_reference("".join(words))
+
+
+def digit_runs(text: str) -> list[str]:
+    """Numbers in a text, digits only: '$18,450.00 on 2026-10-03' -> ['1845000', '20261003']."""
+    return [re.sub(r"\D", "", m) for m in re.findall(r"\d[\d,./:-]*\d|\d", text)]
+
+
+def unsupported_numbers(text: str, allowed: set[str]) -> list[str]:
+    """Numbers of 3 or more digits in `text` that are not part of any allowed number.
+
+    This is a simple check for invented facts. It only looks at numbers written
+    as digits (amounts, dates, IDs), so it can miss things and can flag harmless
+    ones. Read the transcript before trusting it.
+    """
+    bad = []
+    for run in digit_runs(text):
+        if len(run) < 3:
+            continue
+        if not any(run in ok for ok in allowed):
+            bad.append(run)
+    return bad
+
+
+def _collect_strings(value: Any) -> list[str]:
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _collect_strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _collect_strings(v)]
+    return [str(value)]
+
+
+class CallRecorder:
+    def __init__(self, *, room: str, claim: dict[str, Any], settings: dict[str, Any]) -> None:
+        self.started_at = time.time()
+        stamp = datetime.fromtimestamp(self.started_at).strftime("%Y%m%d-%H%M%S")
+        self.dir = RUNS_DIR / stamp
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+        self.line_state = "menu"
+        self._closed = False
+        self._speech_started: float | None = None
+        self._speech_audible = False
+        self._session: AgentSession | None = None
+        self._transcript: list[dict[str, Any]] = []
+        self._counts = {"saved_references": 0, "offers": 0, "unsupported_numbers": 0}
+
+        # Numbers the agent may say: the ones in the claim file, plus any the
+        # other side says during the call (added in _on_item).
+        facts = {k: v for k, v in claim.items() if k != "rep_notes"}
+        self._allowed_numbers = {n for s in _collect_strings(facts) for n in digit_runs(s)}
+
+        self._write_json(
+            "call.json",
+            {
+                "room": room,
+                "claim_id": claim.get("claim_id"),
+                "started_at": self.started_at,
+                "settings": settings,
+            },
+        )
+
+    # -- writing ---------------------------------------------------------------
+
+    def _write_json(self, name: str, data: Any) -> None:
+        (self.dir / name).write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+
+    def _append(self, name: str, record: dict[str, Any]) -> None:
+        record = {"t": time.time(), "line_state": self.line_state, **record}
+        with (self.dir / name).open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, default=str) + "\n")
+
+    def event(self, kind: str, **data: Any) -> None:
+        self._append("events.jsonl", {"kind": kind, **data})
+
+    # -- called by the caller agent -----------------------------------------------
+
+    def set_line_state(self, state: str) -> None:
+        previous, self.line_state = self.line_state, state
+        self.event("line_state", state=state, previous=previous)
+
+    def reference(self, status: str, number: str, said_by: str, **data: Any) -> None:
+        """status: noted | refused | saved."""
+        if status == "saved":
+            self._counts["saved_references"] += 1
+        if status in ("noted", "saved"):
+            self._allowed_numbers.update(digit_runs(number))
+        self._append(
+            "references.jsonl",
+            {
+                "status": status,
+                "number": number,
+                "normalized": normalize_reference(number),
+                "said_by": said_by,
+                **data,
+            },
+        )
+
+    def offer(self, offer: str) -> None:
+        self._counts["offers"] += 1
+        self._append("offers.jsonl", {"offer": offer, "accepted": False})
+
+    # -- session events ---------------------------------------------------------
+
+    def attach(self, session: AgentSession) -> None:
+        self._session = session
+        session.on("conversation_item_added", self._on_item)
+        session.on("agent_state_changed", self._on_agent_state)
+        session.on("user_input_transcribed", self._on_user_transcript)
+        session.on("speech_created", self._on_speech_created)
+        session.on("function_tools_executed", self._on_tools)
+        session.on("metrics_collected", self._on_metrics)
+        session.on("close", self._on_close)
+
+    def _on_item(self, ev: ConversationItemAddedEvent) -> None:
+        item = ev.item
+        if getattr(item, "type", None) != "message":
+            return
+        text = item.text_content or ""
+        record: dict[str, Any] = {
+            "id": item.id,
+            "role": item.role,
+            "text": text,
+            "interrupted": item.interrupted,
+            "metrics": dict(item.metrics),
+        }
+        if item.role == "user":
+            self._allowed_numbers.update(digit_runs(text))
+        elif item.role == "assistant":
+            bad = unsupported_numbers(text, self._allowed_numbers)
+            if bad:
+                record["unsupported_numbers"] = bad
+                self._counts["unsupported_numbers"] += len(bad)
+        self._append("transcript.jsonl", record)
+        self._transcript.append({"line_state": self.line_state, **record})
+
+    def _on_agent_state(self, ev: AgentStateChangedEvent) -> None:
+        if ev.new_state == "speaking" and self._speech_started is None:
+            self._speech_started = ev.created_at
+            # Not audible when the hold gate has turned the audio output off.
+            self._speech_audible = bool(self._session and self._session.output.audio_enabled)
+        elif ev.old_state == "speaking" and self._speech_started is not None:
+            self._end_speech(ev.created_at)
+
+    def _end_speech(self, end: float) -> None:
+        start, self._speech_started = self._speech_started, None
+        if start is not None:
+            self.event("agent_speech", start=start, end=end, audible=self._speech_audible)
+
+    def _on_user_transcript(self, ev: UserInputTranscribedEvent) -> None:
+        # Kept apart from the transcript: this also catches hold messages that
+        # never become a chat message.
+        if ev.is_final and ev.transcript:
+            self.event("heard", text=ev.transcript)
+
+    def _on_speech_created(self, ev: SpeechCreatedEvent) -> None:
+        self.event("speech_created", source=ev.source, user_initiated=ev.user_initiated)
+
+    def _on_tools(self, ev: FunctionToolsExecutedEvent) -> None:
+        for call, output in ev.zipped():
+            self.event(
+                "tool",
+                name=call.name,
+                arguments=call.arguments,
+                output=output.output,
+                is_error=output.is_error,
+            )
+
+    def _on_metrics(self, ev: MetricsCollectedEvent) -> None:
+        fields = _METRIC_FIELDS.get(ev.metrics.type)
+        if fields is None:
+            return
+        data = {name: getattr(ev.metrics, name, None) for name in fields}
+        self.event("metric", type=ev.metrics.type, **data)
+
+    def _on_close(self, ev: CloseEvent) -> None:
+        self.close(reason=str(ev.reason.value))
+
+    # -- end of call -------------------------------------------------------------
+
+    def close(self, reason: str = "shutdown") -> None:
+        if self._closed:
+            return
+        self._closed = True
+        now = time.time()
+        if self._speech_started is not None:
+            self._end_speech(now)
+        self.event("call_ended", reason=reason)
+
+        lines = []
+        for m in self._transcript:
+            who = "AGENT" if m["role"] == "assistant" else "OTHER" if m["role"] == "user" else m["role"]
+            lines.append(f"[{m['line_state']}] {who}: {m['text']}")
+        (self.dir / "transcript.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        delays = [
+            m["metrics"]["e2e_latency"]
+            for m in self._transcript
+            if m["role"] == "assistant"
+            and m["line_state"] == "live"
+            and "e2e_latency" in m["metrics"]
+        ]
+        self._write_json(
+            "summary.json",
+            {
+                "ended_at": now,
+                "duration_s": round(now - self.started_at, 1),
+                "close_reason": reason,
+                "messages": len(self._transcript),
+                "answer_delays_live_s": delays,
+                **self._counts,
+            },
+        )

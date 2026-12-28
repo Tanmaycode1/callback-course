@@ -1,0 +1,7 @@
+# Exact pins. livekit, livekit-api and livekit-protocol are the versions
+# that the livekit-agents 1.9.7 lock file uses.
+livekit-agents==1.9.7
+livekit==1.3.0
+livekit-api==2.1.0
+livekit-protocol==2.1.0
+python-dotenv==1.2.2
