@@ -299,7 +299,15 @@ class CallerAgent(Agent):
             delta = None if isinstance(chunk, str) else getattr(chunk, "delta", None)
             text += chunk if isinstance(chunk, str) else ((delta.content or "") if delta else "")
             held.append(chunk)
-            if len(text) > NOT_SPEECH_MAX_CHARS or (delta is not None and delta.tool_calls):
+            head = text.lstrip().lower()
+            could_be_silent = (
+                not head or head[0] in "([<*" or head.startswith("silen") or "silen".startswith(head)
+            )
+            if (
+                not could_be_silent
+                or len(text) > NOT_SPEECH_MAX_CHARS
+                or (delta is not None and delta.tool_calls)
+            ):
                 deciding = False
                 for item in held:
                     yield item

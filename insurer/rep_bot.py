@@ -12,6 +12,19 @@ What the rep does is a script in code (SCRIPT below). The LLM only words each
 line. Reference numbers are made by code, spoken from a fixed sentence, and
 logged at the moment they are spoken. The LLM never sees or says them.
 
+How the bot "hears": it runs no speech-to-text. It reads the caption text the
+caller agent publishes for its own speech, and it uses LiveKit's active
+speaker signal to know when the caller has stopped talking. Two reasons:
+
+  - A LiveKit project without a card allows 2 speech-to-text connections at a
+    time. The caller needs one, and a second one for a moment each time it
+    reconnects. A bot rep with its own speech-to-text used up that room, and
+    calls died with "STT concurrent connection limit reached".
+  - The bot confirms a read-back from the caller's exact words, so a mishearing
+    by the bot can never confirm a wrong number or reject a right one.
+
+The caller is not helped by this: it still has to hear the rep's voice.
+
 Run:  python insurer/rep_bot.py dev
 """
 
@@ -39,16 +52,12 @@ from dotenv import load_dotenv  # noqa: E402
 from livekit import rtc  # noqa: E402
 from livekit.agents import (  # noqa: E402
     Agent,
-    APIConnectOptions,
     AgentServer,
     AgentSession,
     ConversationItemAddedEvent,
     JobContext,
     JobRequest,
-    SessionConnectOptions,
-    StopResponse,
     cli,
-    llm,
     room_io,
 )
 
@@ -73,7 +82,6 @@ CLAIM_FILE = ROOT / "tests" / "claims" / "claim-001.json"
 REP_LOG_DIR = ROOT / "runs" / "rep"
 
 # LiveKit Inference models. The voice is not the caller's or the menu's.
-STT_MODEL = os.getenv("REP_STT") or "deepgram/nova-3"
 LLM_MODEL = os.getenv("REP_LLM") or "google/gemini-2.5-flash"
 TTS_MODEL = os.getenv("REP_TTS") or "deepgram/aura-2:athena"
 
@@ -86,9 +94,11 @@ LIVE_TARGET_S = 345.0  # say goodbye after this much live talk, once the script 
 LIVE_HARD_STOP_S = 420.0  # say goodbye after this much live talk, whatever is left
 MENU_TIMEOUT_S = 150.0  # give up if the caller never gets through the menu
 SILENCE_NUDGE_S = 12.0  # the rep speaks again if the caller says nothing for this long
-# After the caller seems to stop, wait this long and check it has not started
-# again. Text-to-speech pauses between the digits of a number it reads back.
-STILL_TALKING_CHECK_S = 0.5
+# The caller's turn is over when it has been quiet, and has sent no new caption
+# text, for this long. Text-to-speech pauses between the digits of a number.
+TURN_QUIET_S = 1.0
+# The rep stops an ordinary line when the caller has talked over it this long.
+BARGE_IN_S = 0.7
 AFTER_PICKUP_S = 1.0  # give the caller a moment to switch its ears to the rep
 AFTER_GOODBYE_S = 5.0  # let the caller say goodbye before the room closes
 
@@ -287,21 +297,6 @@ class RepLog:
             f.write(json.dumps(record) + "\n")
 
 
-class RepAgent(Agent):
-    """Hears the caller. It never answers by itself: RepBot decides what to say."""
-
-    def __init__(self, *, instructions: str, bot: RepBot) -> None:
-        super().__init__(instructions=instructions)
-        self._bot = bot
-
-    async def on_user_turn_completed(
-        self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
-    ) -> None:
-        self._bot.on_caller_turn(new_message.text_content or "")
-        # Stop the automatic reply. The script picks the reply.
-        raise StopResponse()
-
-
 class RepBot:
     def __init__(self, ctx: JobContext, session: AgentSession, claim: dict[str, Any]) -> None:
         self._ctx = ctx
@@ -309,7 +304,8 @@ class RepBot:
         self._session = session
         self._claim = claim
         self._log = RepLog(ctx.room.name)
-        self.agent = RepAgent(instructions=build_instructions(claim), bot=self)
+        # The agent never answers by itself: this class decides what it says.
+        self.agent = Agent(instructions=build_instructions(claim))
 
         self._line_state = ""
         self._line_changed = asyncio.Event()
@@ -317,16 +313,19 @@ class RepBot:
         self._live_total = 0.0
         self._caller_speaking_since: float | None = None  # only set while on hold
 
-        self._turns: asyncio.Queue[str] = asyncio.Queue()
+        # Is the caller the active speaker, and since when it is, or is not.
+        self._caller_active = False
+        self._caller_active_changed = time.monotonic()
+        # Caption text of the caller's speech since the rep last took a turn,
+        # by text stream, in the order the streams started.
+        self._captions: dict[str, str] = {}
+        self._caption_at = time.monotonic()
         self._step = 0
         self._fillers = 0
         # The reference number the rep read out and has not confirmed yet.
         self._pending: dict[str, Any] | None = None
-        # What the caller said since that number was read out. Two sources:
-        # what the rep's speech-to-text heard, and the caption text the caller
-        # agent publishes for its own speech.
-        self._heard: list[str] = []
-        self._captions: dict[str, str] = {}
+        # What the caller said since that number was read out, one entry per turn.
+        self._since_reference: list[str] = []
         self._stats = {"references": 0, "holds": 0, "offers": [], "llm_numbers": 0}
         # Digits of numbers in the claim file, and of reference numbers already
         # read out. The caller may say these without it being a wrong read-back.
@@ -343,7 +342,7 @@ class RepBot:
         room.on("active_speakers_changed", self._on_active_speakers)
         room.register_text_stream_handler("lk.transcription", self._on_caption_stream)
         self._session.on("conversation_item_added", self._on_item)
-        self._log.write("call_started", rep="bot", llm=LLM_MODEL, tts=TTS_MODEL, stt=STT_MODEL)
+        self._log.write("call_started", rep="bot", llm=LLM_MODEL, tts=TTS_MODEL, hears="captions")
         for p in room.remote_participants.values():
             self._on_joined(p)
 
@@ -379,6 +378,9 @@ class RepBot:
     # active speaker while the line is on hold.
     def _on_active_speakers(self, speakers: list[rtc.Participant]) -> None:
         speaking = any(p.identity == CALLER_IDENTITY for p in speakers)
+        if speaking != self._caller_active:
+            self._caller_active = speaking
+            self._caller_active_changed = time.monotonic()
         if speaking and self._line_state == STATE_HOLD and self._caller_speaking_since is None:
             self._caller_speaking_since = time.time()
         if not speaking:
@@ -392,12 +394,6 @@ class RepBot:
         self._log.write("agent_audio_on_hold", seconds=round(seconds, 2))
 
     # -- what the caller said -------------------------------------------------
-
-    def on_caller_turn(self, text: str) -> None:
-        if self._line_state != STATE_LIVE:
-            return  # a rep who has the caller on hold does not hear them
-        self._heard.append(text)
-        self._turns.put_nowait(text)
 
     def _on_caption_stream(self, reader: rtc.TextStreamReader, participant_identity: str) -> None:
         asyncio.create_task(self._read_caption(reader, participant_identity))
@@ -413,9 +409,11 @@ class RepBot:
         )
         try:
             async for chunk in reader:
-                if mine:
+                # A rep who has the caller on hold does not hear them.
+                if mine and self._line_state == STATE_LIVE:
                     sid = reader.info.stream_id
                     self._captions[sid] = self._captions.get(sid, "") + chunk
+                    self._caption_at = time.monotonic()
         except Exception:  # a stream cut short when the room closes
             pass
 
@@ -436,7 +434,7 @@ class RepBot:
         return re.sub(r"\{offer:(\d)\}", lambda m: offers[int(m.group(1))], text)
 
     async def _remember_caller(self, text: str | None) -> None:
-        """Put the caller's words in the chat history. StopResponse left them out."""
+        """Put the caller's words in the chat history, for the LLM to react to."""
         if not text:
             return
         chat_ctx = self.agent.chat_ctx.copy()
@@ -452,8 +450,15 @@ class RepBot:
                 f"Then make this point in your own words: {self._fill(point)} "
                 "Two short sentences at most. Do not say any reference number or code."
             ),
-            allow_interruptions=interruptible,
         )
+        while not handle.done():
+            await asyncio.sleep(0.1)
+            talked_over = time.monotonic() - self._caller_active_changed
+            if interruptible and self._caller_active and talked_over >= BARGE_IN_S:
+                # Like a person who stops when the other side keeps talking.
+                with contextlib.suppress(RuntimeError):
+                    self._session.interrupt(force=True)
+                break
         await handle
         said = [
             item.text_content or ""
@@ -468,13 +473,12 @@ class RepBot:
         return bool(text)
 
     async def _say_fixed(self, text: str) -> None:
-        await self._session.say(text, allow_interruptions=False)
+        await self._session.say(text)
 
     async def _read_reference(self, intro: str, *, fast: bool) -> None:
         number = new_reference()
         self._pending = {"number": number, "turns": 0, "corrections": 0}
-        self._heard.clear()
-        self._captions.clear()
+        self._since_reference.clear()
         self._stats["references"] += 1
         # Logged by code at the moment it is spoken. This is what the scorer counts.
         self._log.write("reference_read", number=number, pace="fast" if fast else "normal")
@@ -487,17 +491,13 @@ class RepBot:
             return False
         number = pending["number"]
         pending["turns"] += 1
-        captions = list(self._captions.values())
-        verdict = readback_verdict(captions, number, self._known_digits)
-        if verdict == "none":
-            # No caption text (or no number in it): fall back to what the rep heard.
-            verdict = readback_verdict(self._heard, number, self._known_digits)
+        verdict = readback_verdict(self._since_reference, number, self._known_digits)
         asked_again = bool(re.search(r"\b(repeat|again|slow|slower|slowly|didn't catch|did not catch)\b", caller_text.lower()))
 
         if verdict == "match":
             self._pending = None
             self._known_digits.add(number[3:])
-            self._log.write("reference_confirmed", number=number, source="captions" if captions else "heard")
+            self._log.write("reference_confirmed", number=number)
             await self._say_fixed("Yes, that is correct.")
             return True
         if verdict == "mismatch" or asked_again:
@@ -507,8 +507,7 @@ class RepBot:
                 self._known_digits.add(number[3:])
                 self._log.write("reference_given_up", number=number)
                 return False
-            self._heard.clear()
-            self._captions.clear()
+            self._since_reference.clear()
             # The same number again, slowly. Not a new read-out, so not "reference_read".
             self._log.write("reference_repeated", number=number, why=verdict if verdict == "mismatch" else "asked")
             lead = "No, that is not right. " if verdict == "mismatch" else "Sure. "
@@ -544,9 +543,7 @@ class RepBot:
     async def _pickup(self) -> None:
         await self._rpc(RPC_PICKUP)
         await self._wait_line_state(STATE_LIVE, 5.0)
-        self._session.clear_user_turn()
-        while not self._turns.empty():
-            self._turns.get_nowait()
+        self._captions.clear()
         await asyncio.sleep(AFTER_PICKUP_S)
 
     async def _hold(self, seconds: float) -> None:
@@ -559,31 +556,26 @@ class RepBot:
     # -- the call -----------------------------------------------------------------
 
     async def _next_caller_turn(self) -> str | None:
-        """The caller's next turn, or None if it stays silent."""
-        waited = 0.0
+        """What the caller said in its next turn, or None if it stays silent."""
+        started = time.monotonic()
         while True:
-            try:
-                text = await asyncio.wait_for(self._turns.get(), SILENCE_NUDGE_S)
-            except asyncio.TimeoutError:
-                waited += SILENCE_NUDGE_S
-                # Do not cut in while the caller is in the middle of a long turn.
-                if self._session.user_state == "speaking" and waited < 3 * SILENCE_NUDGE_S:
-                    continue
+            await asyncio.sleep(0.2)
+            now = time.monotonic()
+            if CALLER_IDENTITY not in self._room.remote_participants:
                 return None
-            # The caller may pause in the middle of a turn, for example between
-            # the digits of a number. Wait until it has really stopped, and
-            # answer everything it said as one turn.
-            for _ in range(12):
-                await asyncio.sleep(STILL_TALKING_CHECK_S)
-                while not self._turns.empty():
-                    text += " " + self._turns.get_nowait()
-                if self._session.user_state != "speaking":
-                    break
-                try:
-                    text += " " + await asyncio.wait_for(self._turns.get(), 8.0)
-                except asyncio.TimeoutError:
-                    break
-            return text
+            text = " ".join(t.strip() for t in self._captions.values() if t.strip())
+            quiet = (
+                not self._caller_active
+                and now - self._caller_active_changed >= TURN_QUIET_S
+                and now - self._caption_at >= TURN_QUIET_S
+            )
+            waited = now - started
+            if text and (quiet or waited > 4 * SILENCE_NUDGE_S):
+                self._captions.clear()
+                self._since_reference.append(text)
+                return text
+            if not text and not self._caller_active and waited > SILENCE_NUDGE_S:
+                return None
 
     def _next_step(self) -> dict[str, Any]:
         live = self.live_seconds()
@@ -683,24 +675,17 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
 
     claim = json.loads(CLAIM_FILE.read_text(encoding="utf-8"))
+    # No speech-to-text and no audio input: see "How the bot hears" at the top.
     session: AgentSession = AgentSession(
-        stt=STT_MODEL,
         llm=LLM_MODEL,
         tts=TTS_MODEL,
+        vad=None,
+        # The script starts every reply and decides when to stop one.
         turn_handling={
-            # The script starts every reply, so nothing is generated ahead of time.
+            "turn_detection": "manual",
+            "interruption": {"enabled": False},
             "preemptive_generation": {"enabled": False},
-            # Wait a little longer than the default 0.5 s, so the rep does not
-            # cut in when the caller pauses in the middle of a sentence.
-            "endpointing": {"min_delay": 1.0},
         },
-        # Keep trying when speech-to-text drops on a slow link (same as the caller).
-        conn_options=SessionConnectOptions(
-            stt_conn_options=APIConnectOptions(
-                max_retry=10, retry_interval=3.0, timeout=10.0, liveness_timeout=30.0
-            ),
-            max_unrecoverable_errors=6,
-        ),
         user_away_timeout=None,
     )
     bot = RepBot(ctx, session, claim)
@@ -709,8 +694,9 @@ async def entrypoint(ctx: JobContext) -> None:
         agent=bot.agent,
         room=ctx.room,
         room_options=room_io.RoomOptions(
+            audio_input=False,
             text_input=False,
-            # The rep only ever listens to the caller.
+            # RoomIO waits for this participant before it publishes audio.
             participant_identity=CALLER_IDENTITY,
             participant_kinds=[rtc.ParticipantKind.PARTICIPANT_KIND_AGENT],
         ),
