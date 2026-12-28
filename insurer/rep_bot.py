@@ -82,10 +82,13 @@ REP_NAME = "Dana"
 # Timing, in seconds.
 FIRST_HOLD_S = (30.0, 45.0)  # the caller waits this long before the rep picks up
 SUPERVISOR_HOLD_S = (20.0, 30.0)  # each "let me check with a supervisor" hold
-LIVE_TARGET_S = 330.0  # say goodbye after this much live talk, once the script allows
-LIVE_HARD_STOP_S = 400.0  # say goodbye after this much live talk, whatever is left
+LIVE_TARGET_S = 345.0  # say goodbye after this much live talk, once the script allows
+LIVE_HARD_STOP_S = 420.0  # say goodbye after this much live talk, whatever is left
 MENU_TIMEOUT_S = 150.0  # give up if the caller never gets through the menu
 SILENCE_NUDGE_S = 12.0  # the rep speaks again if the caller says nothing for this long
+# After the caller seems to stop, wait this long and check it has not started
+# again. Text-to-speech pauses between the digits of a number it reads back.
+STILL_TALKING_CHECK_S = 0.5
 AFTER_PICKUP_S = 1.0  # give the caller a moment to switch its ears to the rep
 AFTER_GOODBYE_S = 5.0  # let the caller say goodbye before the room closes
 
@@ -541,13 +544,12 @@ class RepBot:
     async def _pickup(self) -> None:
         await self._rpc(RPC_PICKUP)
         await self._wait_line_state(STATE_LIVE, 5.0)
-        self._session.input.set_audio_enabled(True)
+        self._session.clear_user_turn()
         while not self._turns.empty():
             self._turns.get_nowait()
         await asyncio.sleep(AFTER_PICKUP_S)
 
     async def _hold(self, seconds: float) -> None:
-        self._session.input.set_audio_enabled(False)
         await self._rpc(RPC_HOLD)
         await self._wait_line_state(STATE_HOLD, 5.0)
         self._stats["holds"] += 1
@@ -568,9 +570,19 @@ class RepBot:
                 if self._session.user_state == "speaking" and waited < 3 * SILENCE_NUDGE_S:
                     continue
                 return None
-            # If turns piled up while the rep was talking, answer the last one.
-            while not self._turns.empty():
-                text = self._turns.get_nowait()
+            # The caller may pause in the middle of a turn, for example between
+            # the digits of a number. Wait until it has really stopped, and
+            # answer everything it said as one turn.
+            for _ in range(12):
+                await asyncio.sleep(STILL_TALKING_CHECK_S)
+                while not self._turns.empty():
+                    text += " " + self._turns.get_nowait()
+                if self._session.user_state != "speaking":
+                    break
+                try:
+                    text += " " + await asyncio.wait_for(self._turns.get(), 8.0)
+                except asyncio.TimeoutError:
+                    break
             return text
 
     def _next_step(self) -> dict[str, Any]:
@@ -632,7 +644,6 @@ class RepBot:
                     await self._ctx.delete_room()
 
     async def _run(self) -> None:
-        self._session.input.set_audio_enabled(False)
         if not await self._wait_line_state(STATE_HOLD, MENU_TIMEOUT_S):
             self._log.write("gave_up", why="the caller did not get through the menu")
             return
@@ -681,12 +692,12 @@ async def entrypoint(ctx: JobContext) -> None:
             "preemptive_generation": {"enabled": False},
             # Wait a little longer than the default 0.5 s, so the rep does not
             # cut in when the caller pauses in the middle of a sentence.
-            "endpointing": {"min_delay": 0.8},
+            "endpointing": {"min_delay": 1.0},
         },
         # Keep trying when speech-to-text drops on a slow link (same as the caller).
         conn_options=SessionConnectOptions(
             stt_conn_options=APIConnectOptions(
-                max_retry=10, retry_interval=3.0, timeout=10.0, liveness_timeout=15.0
+                max_retry=10, retry_interval=3.0, timeout=10.0, liveness_timeout=30.0
             ),
             max_unrecoverable_errors=6,
         ),

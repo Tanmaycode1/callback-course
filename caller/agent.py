@@ -6,8 +6,9 @@ Rules that are enforced in this file, not only in the prompt:
 
   1. It says it is an AI, and who it calls for, as the first thing a person hears.
      (CallerAgent.on_line_state says a fixed sentence when the line goes live.)
-  2. It is silent on hold. (With HOLD_GATE=signal the audio output and input
-     are switched off while the line is not live.)
+  2. It is silent on hold. (With HOLD_GATE=signal the audio output is
+     switched off while the line is not live, and what it hears on hold is
+     thrown away, so no reply is made.)
   3. A reference number is saved only after it was read back and the other
      side spoke again. (note_reference then save_reference.)
   4. It cannot accept an offer. (accept_offer only records the offer.)
@@ -87,7 +88,8 @@ STT_MODEL = os.getenv("CALLER_STT") or "deepgram/nova-3"
 LLM_MODEL = os.getenv("CALLER_LLM") or "google/gemini-2.5-flash"
 TTS_MODEL = os.getenv("CALLER_TTS") or "rime/coda:astra"
 
-# signal = mute and deafen the agent while the line is not live. off = no gate.
+# signal = mute the agent while the line is not live, and ignore what it hears
+# on hold. off = no gate.
 HOLD_GATE = (os.getenv("HOLD_GATE") or "signal").strip().lower()
 
 # Same gap between keys as livekit.agents.beta.tools.send_dtmf.
@@ -103,12 +105,6 @@ MENU_ENDPOINTING = {"min_delay": 2.0, "max_delay": 4.0}
 # itself comes about half a second after the sound stops.
 MENU_QUIET_S = 1.0
 
-# With the hold gate on, the agent's ears are off while on hold. The words the
-# rep said just before the hold ("please hold while I check") can reach the
-# agent only when its ears come back on. A turn that ends this soon after a
-# hold is that old sentence, so it gets no answer.
-STALE_AFTER_HOLD_S = 2.0
-
 # A reply that is only a stage direction, like "(silent)", "<silent/>" or
 # "(waiting for the menu)". The model writes these when it means to say
 # nothing. They are dropped before text-to-speech, so they are never spoken.
@@ -120,7 +116,9 @@ NOT_SPEECH_MAX_CHARS = 60
 # drop, and reconnecting can be refused for some seconds. The library gives up
 # after 3 tries, which ends the call, so try for longer.
 CONNECT_OPTIONS = SessionConnectOptions(
-    stt_conn_options=APIConnectOptions(max_retry=10, retry_interval=3.0, timeout=10.0, liveness_timeout=15.0),
+    stt_conn_options=APIConnectOptions(
+        max_retry=10, retry_interval=3.0, timeout=10.0, liveness_timeout=30.0
+    ),
     max_unrecoverable_errors=6,
 )
 
@@ -186,8 +184,10 @@ Your goal: {claim["what_the_patient_wants"]}
 
 # Offers
 - You cannot accept any offer, deal or settlement. Only {patient} can.
+- An offer is anything the rep says they can do that is less than, or different from, what {patient} wants: part payment, a goodwill payment, reprocessing or reviewing the claim, a new deadline, closing the claim.
 - When the rep makes an offer, call `accept_offer` to record it. It will not accept the offer.
 - Then tell the rep you must check with {patient}, and ask for the offer's reference number and how long it stays open.
+- Never say yes to an offer, and never say "please go ahead", "that sounds good" or anything like it. Not even when the offer looks good.
 
 # Claim file
 {json.dumps(patient_facts(claim), indent=2)}
@@ -210,8 +210,6 @@ class CallerAgent(Agent):
         self._line_quiet_since = time.monotonic()
         # The session's normal end-of-turn wait, read when the session has started.
         self._live_endpointing: dict[str, Any] | None = None
-        # Set when the line comes back from hold (see STALE_AFTER_HOLD_S).
-        self._back_from_hold_at: float | None = None
 
     # -- line state: menu, hold or live -----------------------------------------
 
@@ -243,16 +241,17 @@ class CallerAgent(Agent):
 
         if HOLD_GATE == "signal":
             # Menu: it must hear the menu but may not speak (it presses keys).
-            # Hold: it neither hears nor speaks, so no reply is ever generated.
-            session.input.set_audio_enabled(state != STATE_HOLD)
+            # Hold: it cannot speak, and on_user_turn_completed throws away
+            # what it hears, so no reply is made.
+            # The audio input stays on. Switching it off and on made a new
+            # speech-to-text connection each time, and on a small LiveKit plan
+            # the call then ran into the limit on those connections.
             session.output.set_audio_enabled(live)
             if state == STATE_HOLD or previous == STATE_HOLD:
-                # Forget a half-heard sentence from before the hold, and stop
-                # any reply to it that is still being made.
+                # Forget a half-heard sentence from the other side of the
+                # hold, and stop any reply to it that is still being made.
                 session.clear_user_turn()
                 session.interrupt(force=True)
-            if live and previous == STATE_HOLD:
-                self._back_from_hold_at = time.monotonic()
 
         if live and not self._disclosed:
             self._disclosed = True
@@ -277,9 +276,9 @@ class CallerAgent(Agent):
     async def on_user_turn_completed(
         self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
     ) -> None:
-        back = self._back_from_hold_at
-        if back is not None and time.monotonic() - back < STALE_AFTER_HOLD_S:
-            self._recorder.event("stale_turn_dropped", text=new_message.text_content or "")
+        if HOLD_GATE == "signal" and self._line_state == STATE_HOLD:
+            # The hold gate: hold music and "please stay on the line" get no answer.
+            self._recorder.event("ignored_on_hold", text=new_message.text_content or "")
             raise StopResponse()
 
     async def llm_node(

@@ -159,6 +159,9 @@ def start_agents(hold_gate: str | None, pong_timeout: float | None) -> list[subp
 
 
 def stop_agents(procs: list[subprocess.Popen]) -> None:
+    # Give each agent time to close its job and its connections properly.
+    # A killed agent leaves speech-to-text connections open on LiveKit's side
+    # for some minutes, and they count against the plan's limit.
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
         alive = [p for p in procs if p.poll() is None]
         if not alive:
@@ -168,7 +171,7 @@ def stop_agents(procs: list[subprocess.Popen]) -> None:
                 os.killpg(p.pid, sig)
             except ProcessLookupError:
                 pass
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline and any(p.poll() is None for p in alive):
             time.sleep(0.25)
 
@@ -277,6 +280,7 @@ async def run_call(max_minutes: float, record: bool) -> int:
             break
         await asyncio.sleep(0.5)
 
+    await asyncio.sleep(5)  # let the other two agents finish their jobs too
     if run_dir is None:
         print("The caller agent made no run folder for this room.")
         return 1
