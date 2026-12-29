@@ -72,8 +72,8 @@ python insurer/agent.py dev
 ```
 
 ```bash
-# Terminal 2: the caller agent, asked for by name
-CALLER_AGENT_NAME=callback-caller python caller/agent.py dev
+# Terminal 2: the caller agent (it registers as callback-caller)
+python caller/agent.py dev
 ```
 
 ```bash
@@ -124,7 +124,7 @@ python tests/run_call.py --start-agents --max-live-seconds 45   # a short smoke 
 python tests/run_call.py                                    # the agents already run in three terminals
 ```
 
-For the last one, run `python insurer/rep_bot.py dev` in a third terminal instead of the rep page, and start the caller with `CALLER_AGENT_NAME=callback-caller` as above.
+For the last one, run `python insurer/rep_bot.py dev` in a third terminal instead of the rep page, and start the caller as above.
 
 If a call dies with "STT concurrent connection limit reached", wait five minutes and run it again. Connections that were cut, not closed, count against the limit for a few minutes.
 
@@ -132,10 +132,10 @@ If a call dies with "STT concurrent connection limit reached", wait five minutes
 
 The caller also works when our phone line is not there, for example when a test product (Future AGI Environments) runs `caller/agent.py` and puts its own simulated rep in the room as an ordinary participant.
 
-- **How it decides.** If no participant called `insurer-line` is in the room 2.5 seconds after the caller joins, the call is a direct call. If the insurer line joins later, the caller switches back to the three-party flow.
-- **What it does.** The call counts as live from the start. The caller listens to the first participant who is not an agent, and to whoever joins next if that one leaves. It says the same AI disclosure when that participant finishes their first turn, or after 6 seconds if nobody speaks. `press_keys` sends DTMF, and reference numbers and offers work the same way.
+- **How it decides.** If somebody who is not an agent is already in the room with a microphone when the caller joins, and there is no `insurer-line`, the call is a direct call at once. Otherwise the caller waits 2.5 seconds for the insurer line first. If the insurer line joins later, the caller switches back to the three-party flow.
+- **What it does.** The call counts as live from the start. The caller listens to a participant who is not an agent and has a microphone track, and to whoever comes next if that one leaves. It never listens to a participant with no audio track while somebody else has one: test products put a silent recorder in the room. It says the same AI disclosure when the other side finishes their first turn ("Hello?"), or after 3 seconds if nobody speaks. `press_keys` sends DTMF, and reference numbers and offers work the same way.
 - **No hold gate.** There is no hold signal in a direct call, so the code cannot mute the caller on hold. Only the prompt rule "say nothing on hold" applies.
-- **Dispatch.** With `CALLER_AGENT_NAME` empty, which is the default, the worker registers with no name and LiveKit sends it every new room on the project. A worker that registers with a name only gets rooms that ask for that name. So keep it empty where something else makes the room, and set `CALLER_AGENT_NAME=callback-caller` for the three-party flow.
+- **Dispatch.** The worker registers under a name and only joins rooms that ask for that name: `CALLER_AGENT_NAME`, else `LIVEKIT_AGENT_NAME`, else `callback-caller`. A test product that runs `caller/agent.py` sets `LIVEKIT_AGENT_NAME` itself and dispatches by it. `CALLER_AUTO_DISPATCH=1` registers with no name, and LiveKit then sends the worker every new room on the project. Do not use that on a project where a test product also runs the caller: both copies join the product's room as `caller-agent`, LiveKit removes the first, and the product reports that the agent left the call.
 - **Where the record goes.** `runs/` in the repo. If that cannot be written, a folder under the system's temp directory, or the folder in `CALLBACK_RUNS_DIR`. `call.json` says `"mode": "direct"` or `"mode": "line"`.
 
 Try it here, with one plain participant that talks as the rep for about 90 seconds:
@@ -143,6 +143,20 @@ Try it here, with one plain participant that talks as the rep for about 90 secon
 ```bash
 python tests/run_call.py --direct
 ```
+
+To check the first seconds of a call the way a test product's engine sees them (dispatch by name, wait for the caller's audio track, say "Hello?", read the caller's words):
+
+```bash
+LIVEKIT_AGENT_NAME=callback-probe python caller/agent.py start   # terminal 1
+python tests/engine_probe.py --agent-name callback-probe          # terminal 2
+```
+
+### Running it in Future AGI Environments
+
+- The product starts its own copy of `caller/agent.py` from the GitHub repo, under a name it picks, and dispatches by that name. You do not start a worker for it, and the code it runs is what is pushed to GitHub, not what is on your laptop.
+- Give it `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` as environment values. The speech and language models run on LiveKit Inference with the same keys.
+- Before you press Run, stop every caller worker of your own that uses the same LiveKit project with `CALLER_AUTO_DISPATCH=1`. A worker with the default name does no harm.
+- Each call uses one speech-to-text connection on your LiveKit project. On a project that allows 2, run one trial at a time and nothing else next to it.
 
 ## Score
 

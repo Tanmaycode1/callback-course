@@ -30,10 +30,12 @@ Two kinds of call, picked automatically (CallerAgent.start_routing):
 
 Run:  python caller/agent.py dev
 
-Dispatch: with CALLER_AGENT_NAME empty (the default) the worker takes a job
-for every new room on the LiveKit project, which is what an environment that
-just puts the agent in a room needs. Set CALLER_AGENT_NAME=callback-caller for
-explicit dispatch by name; tests/run_call.py does this for its own agents.
+Dispatch: the worker registers under a name and only joins rooms that ask for
+that name (see dispatch_name). A test product that starts this file itself
+sets LIVEKIT_AGENT_NAME and dispatches by that name. Never run a second caller
+worker with no name on the same LiveKit project while it does: that worker
+would join the product's rooms too, under the same identity, and one would
+push the other out of the room.
 """
 
 from __future__ import annotations
@@ -81,6 +83,7 @@ from caller.checks import heard_reference, spaced  # noqa: E402
 from caller.metrics import CallRecorder, normalize_reference, spoken_to_reference  # noqa: E402
 from insurer.brand import INSURER_NAME  # noqa: E402
 from insurer.protocol import (  # noqa: E402
+    CALLER_AGENT_NAME,
     CALLER_IDENTITY,
     INSURER_IDENTITY,
     KEYPRESS_TOPIC,
@@ -113,10 +116,15 @@ MODE_LINE = "line"
 MODE_DIRECT = "direct"
 # How long to wait for our insurer line after joining before the call is
 # taken to be a direct one. If the line joins later, the caller switches back.
+# There is no wait when somebody with a microphone is already in the room
+# (CallerAgent._someone_is_waiting): a test product's simulated person is there
+# before the caller, and says "Hello?" the moment the caller arrives.
 DIRECT_DECIDE_S = 2.5
 # In a direct call the disclosure is said when the other side finishes its
-# first turn, or after this long if nobody has spoken.
-DIRECT_DISCLOSE_AFTER_S = 6.0
+# first turn, or after this long if nobody has spoken. Kept short: a person
+# who picked up the phone and hears nothing hangs up, and a test product
+# counts a long silence on both sides as a call that stalled.
+DIRECT_DISCLOSE_AFTER_S = 3.0
 # In a direct call, end the session when nobody has been there for this long.
 DIRECT_EMPTY_CLOSE_S = 30.0
 # The library closes the session when the participant it listens to leaves for
@@ -357,8 +365,14 @@ class CallerAgent(Agent):
         room.on("participant_connected", self._on_participant_joined)
         room.on("participant_disconnected", self._on_participant_left)
         room.on("participant_attributes_changed", self._on_attributes)
+        room.on("track_published", self._on_tracks_changed)
+        room.on("track_unpublished", self._on_tracks_changed)
         if INSURER_IDENTITY in room.remote_participants:
             self._enter_line_mode()
+        elif self._someone_is_waiting():
+            # Somebody is already on the line. Listen from the first moment,
+            # so their "Hello?" is heard.
+            self._enter_direct_mode()
         else:
             self._start_task("decide", self._decide_direct_later())
 
@@ -420,17 +434,44 @@ class CallerAgent(Agent):
         )
         self._retarget()
 
+    @staticmethod
+    def _has_microphone(participant: rtc.RemoteParticipant) -> bool:
+        return any(
+            pub.kind == rtc.TrackKind.KIND_AUDIO for pub in participant.track_publications.values()
+        )
+
+    def _someone_is_waiting(self) -> bool:
+        """True when a participant who is not an agent, and not our rep, has a microphone."""
+        return any(
+            p.identity not in (INSURER_IDENTITY, REP_IDENTITY)
+            and p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+            and self._has_microphone(p)
+            for p in self._room.remote_participants.values()
+        )
+
     def _pick_target(self) -> rtc.RemoteParticipant | None:
-        """The first participant who is not an agent. Failing that, the first agent."""
+        """Who to listen to in a direct call.
+
+        Best: a participant who is not an agent and has a microphone track.
+        A participant with no audio track cannot be the other side of a call.
+        Test products put a silent recorder in the room next to the simulated
+        person, and listening to the recorder makes the caller deaf. Without
+        any microphone in the room, the first non-agent, then the first agent.
+        """
         others = [
             p for p in self._room.remote_participants.values() if p.identity != INSURER_IDENTITY
         ]
-        if self._target is not None:
-            current = next((p for p in others if p.identity == self._target), None)
-            if current is not None and current.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT:
-                return current
-        people = [p for p in others if p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT]
-        return (people or others or [None])[0]
+        agent = rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+
+        def rank(p: rtc.RemoteParticipant) -> tuple[int, int, int]:
+            # Lower is better. The current target wins a tie, so it is kept.
+            return (
+                0 if self._has_microphone(p) else 1,
+                0 if p.kind != agent else 1,
+                0 if p.identity == self._target else 1,
+            )
+
+        return min(others, key=rank, default=None)
 
     def _retarget(self) -> None:
         """Direct call: listen to whoever is there now."""
@@ -476,6 +517,14 @@ class CallerAgent(Agent):
                 self._enter_line_mode()
         elif self._mode == MODE_DIRECT:
             self._retarget()
+
+    def _on_tracks_changed(self, *_: Any) -> None:
+        if self._mode == MODE_DIRECT:
+            # Somebody got, or lost, a microphone: check who to listen to.
+            self._retarget()
+        elif self._mode is None and self._someone_is_waiting():
+            self._stop_task("decide")
+            self._enter_direct_mode()
 
     def _on_participant_left(self, participant: rtc.RemoteParticipant) -> None:
         if self._mode == MODE_DIRECT:
@@ -739,17 +788,28 @@ server = AgentServer()
 
 
 def dispatch_name() -> str:
-    """The name the worker registers under. Empty means automatic dispatch.
+    """The name the worker registers under.
 
-    In livekit-agents 1.9.7 (worker.py) a worker that registers with an
-    agent_name only gets jobs that ask for that name: LiveKit never sends it a
-    room by itself. A worker with no name gets a job for every new room. An
-    environment that just puts the agent in a room needs the second kind, so
-    that is the default. For explicit dispatch by name, set
-    CALLER_AGENT_NAME=callback-caller (tests/run_call.py does). The library's
-    own LIVEKIT_AGENT_NAME and LIVEKIT_AGENT_NAME_OVERRIDE work as well.
+    First of: CALLER_AGENT_NAME, LIVEKIT_AGENT_NAME, "callback-caller".
+    (The library's LIVEKIT_AGENT_NAME_OVERRIDE beats all three, in worker.py.)
+
+    A worker with a name only gets jobs that ask for that name. That is what
+    everybody who starts this file wants: tests/run_call.py and the rep page
+    ask for "callback-caller", and a test product that runs this file sets
+    LIVEKIT_AGENT_NAME to a name of its own and dispatches by it.
+
+    A worker with no name gets a job for EVERY new room on the LiveKit
+    project, including rooms another copy of this agent was asked into. Both
+    then join as "caller-agent" and LiveKit removes the first one. Only
+    CALLER_AUTO_DISPATCH=1 gives a worker with no name.
     """
-    return (os.getenv("CALLER_AGENT_NAME") or "").strip()
+    if (os.getenv("CALLER_AUTO_DISPATCH") or "").strip().lower() in ("1", "true", "yes"):
+        return ""
+    for var in ("CALLER_AGENT_NAME", "LIVEKIT_AGENT_NAME"):
+        name = (os.getenv(var) or "").strip()
+        if name:
+            return name
+    return CALLER_AGENT_NAME
 
 
 async def on_request(req: JobRequest) -> None:

@@ -9,9 +9,9 @@ the bot rep in it, records the room's audio, and returns when the call ends.
     python tests/run_call.py --start-agents --max-live-seconds 45   # a short smoke call
     python tests/run_call.py --direct                  # no insurer line: tests the caller's direct mode
 
---direct starts only the caller agent, with automatic dispatch, makes a room
-and puts one ordinary participant in it that talks as the rep for about 90
-seconds (insurer/rep_bot.py --direct). Nothing asks for the caller by name.
+--direct starts only the caller agent, makes a room, asks the caller into it
+by name, and puts one ordinary participant in it that talks as the rep for
+about 90 seconds (insurer/rep_bot.py --direct).
 
 Output: the call's folder, runs/<timestamp>/, with the caller's records and
 call.wav (all three voices mixed into one mono file). Then score it:
@@ -146,10 +146,10 @@ def start_agents(
         env["HOLD_GATE"] = hold_gate
     if max_live_seconds:
         env["REP_MAX_LIVE_S"] = str(max_live_seconds)
-    # A normal call asks for the caller by name. A direct call asks for nothing:
-    # the caller registers with no name and LiveKit sends it the new room.
-    env["CALLER_AGENT_NAME"] = "" if direct else protocol.CALLER_AGENT_NAME
+    # Every call asks for the caller by name.
+    env["CALLER_AGENT_NAME"] = protocol.CALLER_AGENT_NAME
     env.pop("LIVEKIT_AGENT_NAME", None)
+    env.pop("CALLER_AUTO_DISPATCH", None)
     scripts = {"caller": AGENT_SCRIPTS["caller"]} if direct else AGENT_SCRIPTS
     procs = []
     for name, script in scripts.items():
@@ -271,9 +271,13 @@ async def run_call(max_minutes: float, record: bool, direct_seconds: float | Non
         await room.connect(url, token, rtc.RoomOptions(auto_subscribe=record))
 
         if direct:
-            # No dispatch at all: the caller must arrive by itself. Then one
-            # ordinary participant joins and talks.
+            # Only the caller is asked into the room. Then one ordinary
+            # participant joins and talks.
             from insurer.rep_bot import DIRECT_IDENTITY
+
+            await lk.agent_dispatch.create_dispatch(
+                api.CreateAgentDispatchRequest(agent_name=protocol.CALLER_AGENT_NAME, room=room_name)
+            )
 
             direct_rep = start_direct_rep(room_name, direct_seconds or 90.0)
             rep_identity = DIRECT_IDENTITY
