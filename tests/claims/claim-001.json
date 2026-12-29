@@ -31,6 +31,7 @@
     "The refusal letter is dated 2026-11-12 and cites no prior authorization.",
     "The patient has 180 days from the refusal letter date to appeal."
   ],
+  "call_basis": "Mira Vance asked this AI assistant to call the insurer about this claim.",
   "what_the_patient_wants": "The refusal reversed and the claim paid in full under the plan's normal emergency benefits, or a clear next step with a date and a reference number.",
   "rep_notes": {
     "what_your_screen_shows": [

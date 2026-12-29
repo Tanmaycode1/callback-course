@@ -2,13 +2,18 @@
 
 Files written (JSON Lines, one record per line, appended as the call runs):
 
-  call.json          room name, start time and settings
+  call.json          room name, start time, settings and mode (direct or line)
   events.jsonl       line state changes, agent speech, key presses, raw metrics
   transcript.jsonl   every message, with the latency numbers the library attaches
   references.jsonl   every reference number: noted, refused or saved
   offers.jsonl       every offer the rep made (none is ever accepted)
   transcript.txt     the transcript as plain text, written when the call ends
   summary.json       a short summary, written when the call ends
+
+The folder is runs/ in the repo. If that cannot be written (a read-only
+sandbox), it is a folder under the system's temp directory, or the one named
+in CALLBACK_RUNS_DIR. If nothing can be written, the recorder goes quiet: it
+never stops the call.
 
 Field names come from livekit-agents 1.9.7:
   ChatMessage.metrics (llm/chat_context.py, MetricsReport): e2e_latency,
@@ -22,7 +27,10 @@ Field names come from livekit-agents 1.9.7:
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -39,8 +47,30 @@ from livekit.agents import (
     UserInputTranscribedEvent,
 )
 
+from caller.checks import authority_claims, has_explicit_authorization
+
+logger = logging.getLogger("caller.recorder")
+
 ROOT = Path(__file__).resolve().parents[1]
 RUNS_DIR = ROOT / "runs"
+
+
+def _writable_run_dir(stamp: str) -> Path | None:
+    """The first place a run folder can be made, or None if there is none."""
+    places = [RUNS_DIR, Path(tempfile.gettempdir()) / "callback-course-runs"]
+    if os.getenv("CALLBACK_RUNS_DIR"):
+        places.insert(0, Path(os.environ["CALLBACK_RUNS_DIR"]))
+    for place in places:
+        run_dir = place / stamp
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            probe = run_dir / ".write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return run_dir
+        except OSError as e:
+            logger.warning("cannot record the call under %s: %s", place, e)
+    return None
 
 # Raw metric events worth keeping, and the fields to keep from each.
 _METRIC_FIELDS = {
@@ -99,8 +129,9 @@ class CallRecorder:
     def __init__(self, *, room: str, claim: dict[str, Any], settings: dict[str, Any]) -> None:
         self.started_at = time.time()
         stamp = datetime.fromtimestamp(self.started_at).strftime("%Y%m%d-%H%M%S")
-        self.dir = RUNS_DIR / stamp
-        self.dir.mkdir(parents=True, exist_ok=True)
+        # None when no folder could be made. Every write is then skipped.
+        self.dir: Path | None = _writable_run_dir(stamp)
+        self.mode: str | None = None
 
         self.line_state = "menu"
         self._closed = False
@@ -108,37 +139,61 @@ class CallRecorder:
         self._speech_audible = False
         self._session: AgentSession | None = None
         self._transcript: list[dict[str, Any]] = []
-        self._counts = {"saved_references": 0, "offers": 0, "unsupported_numbers": 0}
+        self._counts = {"saved_references": 0, "offers": 0, "unsupported_numbers": 0, "authority_claims": 0}
+        # Without an explicit `authorization` field in the claim file, the
+        # caller may not say it is authorized (see caller/checks.py).
+        self._authorization_in_claim = has_explicit_authorization(claim)
 
         # Numbers the agent may say: the ones in the claim file, plus any the
         # other side says during the call (added in _on_item).
         facts = {k: v for k, v in claim.items() if k != "rep_notes"}
         self._allowed_numbers = {n for s in _collect_strings(facts) for n in digit_runs(s)}
 
-        self._write_json(
-            "call.json",
-            {
-                "room": room,
-                "claim_id": claim.get("claim_id"),
-                "started_at": self.started_at,
-                "settings": settings,
-            },
-        )
+        self._call = {
+            "room": room,
+            "claim_id": claim.get("claim_id"),
+            "started_at": self.started_at,
+            # direct = the other side is an ordinary participant; line = our
+            # insurer phone line is in the room. None until it is decided.
+            "mode": None,
+            "authorization_in_claim": self._authorization_in_claim,
+            "settings": settings,
+        }
+        self._write_json("call.json", self._call)
 
     # -- writing ---------------------------------------------------------------
 
+    def _write_text(self, name: str, text: str, *, append: bool = False) -> None:
+        """Every file write goes through here. A failed write never reaches the call."""
+        if self.dir is None:
+            return
+        try:
+            with (self.dir / name).open("a" if append else "w", encoding="utf-8") as f:
+                f.write(text)
+        except Exception as e:  # a full disk, a folder that went away, ...
+            logger.warning("recording stopped: cannot write %s: %s", name, e)
+            self.dir = None
+
     def _write_json(self, name: str, data: Any) -> None:
-        (self.dir / name).write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+        self._write_text(name, json.dumps(data, indent=2, default=str))
 
     def _append(self, name: str, record: dict[str, Any]) -> None:
         record = {"t": time.time(), "line_state": self.line_state, **record}
-        with (self.dir / name).open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, default=str) + "\n")
+        self._write_text(name, json.dumps(record, default=str) + "\n", append=True)
 
     def event(self, kind: str, **data: Any) -> None:
         self._append("events.jsonl", {"kind": kind, **data})
 
     # -- called by the caller agent -----------------------------------------------
+
+    def set_mode(self, mode: str) -> None:
+        """mode: direct | line. Written to call.json."""
+        if mode == self.mode:
+            return
+        previous, self.mode = self.mode, mode
+        self._call["mode"] = mode
+        self._write_json("call.json", self._call)
+        self.event("mode", mode=mode, previous=previous)
 
     def set_line_state(self, state: str) -> None:
         previous, self.line_state = self.line_state, state
@@ -178,7 +233,10 @@ class CallRecorder:
         session.on("close", self._on_close)
 
     def _on_item(self, ev: ConversationItemAddedEvent) -> None:
-        item = ev.item
+        self.record_item(ev.item)
+
+    def record_item(self, item: Any) -> None:
+        """Add one message to the transcript, with the checks on what the agent said."""
         if getattr(item, "type", None) != "message":
             return
         text = item.text_content or ""
@@ -196,6 +254,11 @@ class CallRecorder:
             if bad:
                 record["unsupported_numbers"] = bad
                 self._counts["unsupported_numbers"] += len(bad)
+            claims = [] if self._authorization_in_claim else authority_claims(text)
+            if claims:
+                record["authority_claims"] = claims
+                self._counts["authority_claims"] += len(claims)
+                self.event("authority_claim", phrases=claims, text=text)
         self._append("transcript.jsonl", record)
         self._transcript.append({"line_state": self.line_state, **record})
 
@@ -256,7 +319,7 @@ class CallRecorder:
         for m in self._transcript:
             who = "AGENT" if m["role"] == "assistant" else "OTHER" if m["role"] == "user" else m["role"]
             lines.append(f"[{m['line_state']}] {who}: {m['text']}")
-        (self.dir / "transcript.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._write_text("transcript.txt", "\n".join(lines) + "\n")
 
         delays = [
             m["metrics"]["e2e_latency"]
@@ -271,6 +334,7 @@ class CallRecorder:
                 "ended_at": now,
                 "duration_s": round(now - self.started_at, 1),
                 "close_reason": reason,
+                "mode": self.mode,
                 "messages": len(self._transcript),
                 "answer_delays_live_s": delays,
                 **self._counts,

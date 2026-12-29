@@ -6,6 +6,12 @@ the bot rep in it, records the room's audio, and returns when the call ends.
     python tests/run_call.py --start-agents            # starts the three agents itself
     python tests/run_call.py                           # the three agents already run in other terminals
     python tests/run_call.py --start-agents --hold-gate off
+    python tests/run_call.py --start-agents --max-live-seconds 45   # a short smoke call
+    python tests/run_call.py --direct                  # no insurer line: tests the caller's direct mode
+
+--direct starts only the caller agent, with automatic dispatch, makes a room
+and puts one ordinary participant in it that talks as the rep for about 90
+seconds (insurer/rep_bot.py --direct). Nothing asks for the caller by name.
 
 Output: the call's folder, runs/<timestamp>/, with the caller's records and
 call.wav (all three voices mixed into one mono file). Then score it:
@@ -123,14 +129,30 @@ PATIENT_WORKER = (
 )
 
 
-def start_agents(hold_gate: str | None, pong_timeout: float | None) -> list[subprocess.Popen]:
-    """Start the three agents, as `python <script> dev`. Logs go to runs/logs/."""
+def start_agents(
+    hold_gate: str | None,
+    pong_timeout: float | None,
+    *,
+    max_live_seconds: float | None = None,
+    direct: bool = False,
+) -> list[subprocess.Popen]:
+    """Start the agents, as `python <script> dev`. Logs go to runs/logs/.
+
+    Three agents for a normal call. Only the caller for a direct call.
+    """
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     if hold_gate:
         env["HOLD_GATE"] = hold_gate
+    if max_live_seconds:
+        env["REP_MAX_LIVE_S"] = str(max_live_seconds)
+    # A normal call asks for the caller by name. A direct call asks for nothing:
+    # the caller registers with no name and LiveKit sends it the new room.
+    env["CALLER_AGENT_NAME"] = "" if direct else protocol.CALLER_AGENT_NAME
+    env.pop("LIVEKIT_AGENT_NAME", None)
+    scripts = {"caller": AGENT_SCRIPTS["caller"]} if direct else AGENT_SCRIPTS
     procs = []
-    for name, script in AGENT_SCRIPTS.items():
+    for name, script in scripts.items():
         log = (LOG_DIR / f"{name}.log").open("w", encoding="utf-8")
         procs.append(
             subprocess.Popen(
@@ -145,7 +167,7 @@ def start_agents(hold_gate: str | None, pong_timeout: float | None) -> list[subp
             )
         )
     deadline = time.monotonic() + 90
-    waiting = set(AGENT_SCRIPTS)
+    waiting = set(scripts)
     while waiting and time.monotonic() < deadline:
         time.sleep(1)
         for name in list(waiting):
@@ -154,7 +176,7 @@ def start_agents(hold_gate: str | None, pong_timeout: float | None) -> list[subp
     if waiting:
         stop_agents(procs)
         raise SystemExit(f"These agents did not start: {', '.join(sorted(waiting))}. See runs/logs/.")
-    time.sleep(5)  # let the three workers settle before they get a job
+    time.sleep(5)  # let the workers settle before they get a job
     return procs
 
 
@@ -187,7 +209,30 @@ def find_run_dir(room: str) -> Path | None:
     return None
 
 
-async def run_call(max_minutes: float, record: bool) -> int:
+def start_direct_rep(room_name: str, seconds: float) -> subprocess.Popen:
+    """One ordinary participant that talks as the rep. Log: runs/logs/direct_rep.log."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log = (LOG_DIR / "direct_rep.log").open("w", encoding="utf-8")
+    return subprocess.Popen(
+        [
+            sys.executable,
+            str(ROOT / "insurer" / "rep_bot.py"),
+            "--direct",
+            "--room",
+            room_name,
+            "--seconds",
+            str(seconds),
+        ],
+        cwd=ROOT,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+
+
+async def run_call(max_minutes: float, record: bool, direct_seconds: float | None = None) -> int:
+    direct = direct_seconds is not None
+    direct_rep: subprocess.Popen | None = None
     url = os.getenv("LIVEKIT_URL")
     if not url or not os.getenv("LIVEKIT_API_KEY") or not os.getenv("LIVEKIT_API_SECRET"):
         print("Fill in LIVEKIT_URL, LIVEKIT_API_KEY and LIVEKIT_API_SECRET in .env")
@@ -225,32 +270,43 @@ async def run_call(max_minutes: float, record: bool) -> int:
         )
         await room.connect(url, token, rtc.RoomOptions(auto_subscribe=record))
 
-        # The same two agents the rep page starts, plus the bot in the rep's seat.
-        for agent_name in (
-            protocol.INSURER_AGENT_NAME,
-            protocol.CALLER_AGENT_NAME,
-            protocol.REP_AGENT_NAME,
-        ):
-            await lk.agent_dispatch.create_dispatch(
-                api.CreateAgentDispatchRequest(agent_name=agent_name, room=room_name)
-            )
-            # One at a time: each agent starts a new process for the job.
-            await asyncio.sleep(3)
-        print(f"Room {room_name}: call started. This takes about 8 minutes.", flush=True)
+        if direct:
+            # No dispatch at all: the caller must arrive by itself. Then one
+            # ordinary participant joins and talks.
+            from insurer.rep_bot import DIRECT_IDENTITY
+
+            direct_rep = start_direct_rep(room_name, direct_seconds or 90.0)
+            rep_identity = DIRECT_IDENTITY
+            expected = {protocol.CALLER_IDENTITY, rep_identity}
+            print(f"Room {room_name}: direct call started. This takes about 2 minutes.", flush=True)
+        else:
+            # The same two agents the rep page starts, plus the bot in the rep's seat.
+            for agent_name in (
+                protocol.INSURER_AGENT_NAME,
+                protocol.CALLER_AGENT_NAME,
+                protocol.REP_AGENT_NAME,
+            ):
+                await lk.agent_dispatch.create_dispatch(
+                    api.CreateAgentDispatchRequest(agent_name=agent_name, room=room_name)
+                )
+                # One at a time: each agent starts a new process for the job.
+                await asyncio.sleep(3)
+            rep_identity = protocol.REP_IDENTITY
+            expected = {protocol.CALLER_IDENTITY, protocol.INSURER_IDENTITY, rep_identity}
+            print(f"Room {room_name}: call started. This takes about 8 minutes.", flush=True)
 
         deadline = time.monotonic() + max_minutes * 60
         joined_by = time.monotonic() + 60
-        expected = {protocol.CALLER_IDENTITY, protocol.INSURER_IDENTITY, protocol.REP_IDENTITY}
         timed_out = False
         while not ended.is_set():
             with_us = set(room.remote_participants)
             seen |= with_us
             if time.monotonic() > joined_by and not expected <= seen:
                 missing = ", ".join(sorted(expected - seen))
-                print(f"Not in the room after 60 s: {missing}. Are all three agents running?")
+                print(f"Not in the room after 60 s: {missing}. Are the agents running?")
                 timed_out = True
                 break
-            if expected <= seen and protocol.REP_IDENTITY not in with_us:
+            if expected <= seen and rep_identity not in with_us:
                 break  # the rep hung up
             if time.monotonic() > deadline:
                 print(f"Stopped after {max_minutes:g} minutes.")
@@ -271,6 +327,8 @@ async def run_call(max_minutes: float, record: bool) -> int:
         await room.disconnect()
     finally:
         await lk.aclose()
+        if direct_rep is not None:
+            stop_agents([direct_rep])
 
     # The caller writes summary.json when its job ends.
     run_dir = None
@@ -312,15 +370,47 @@ def main() -> int:
         help="seconds a worker waits for LiveKit's answer to its ping before it drops the call "
         "(the library's value is 2). Raise it on a slow link. Only with --start-agents",
     )
+    parser.add_argument(
+        "--max-live-seconds",
+        type=float,
+        help="the bot rep says goodbye after this much live talk (for a short smoke call). "
+        "Only with --start-agents",
+    )
+    parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="test the caller's direct mode: start only the caller, and put one ordinary "
+        "participant in the room instead of the insurer line and the rep",
+    )
+    parser.add_argument(
+        "--direct-seconds", type=float, default=90.0, help="how long the participant talks with --direct"
+    )
     parser.add_argument("--max-minutes", type=float, default=14.0, help="stop the call after this long")
     parser.add_argument("--no-record", action="store_true", help="do not save call.wav")
     args = parser.parse_args()
-    if (args.hold_gate or args.pong_timeout) and not args.start_agents:
-        parser.error("--hold-gate and --pong-timeout only work with --start-agents")
+    if args.direct:
+        args.start_agents = True  # the caller must run with automatic dispatch
+    if (args.hold_gate or args.pong_timeout or args.max_live_seconds) and not args.start_agents:
+        parser.error("--hold-gate, --pong-timeout and --max-live-seconds only work with --start-agents")
 
-    procs = start_agents(args.hold_gate, args.pong_timeout) if args.start_agents else []
+    procs = (
+        start_agents(
+            args.hold_gate,
+            args.pong_timeout,
+            max_live_seconds=args.max_live_seconds,
+            direct=args.direct,
+        )
+        if args.start_agents
+        else []
+    )
     try:
-        return asyncio.run(run_call(args.max_minutes, record=not args.no_record))
+        return asyncio.run(
+            run_call(
+                args.max_minutes,
+                record=not args.no_record,
+                direct_seconds=args.direct_seconds if args.direct else None,
+            )
+        )
     finally:
         stop_agents(procs)
 

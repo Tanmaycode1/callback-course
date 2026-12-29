@@ -108,6 +108,14 @@ The caller heard the hold messages ("Your call is important to us. Please stay o
 - The caller took "E as in Echo" for a B once. The prompt now says the spelling word is right.
 - The bot rep ended the room when LiveKit restarted its job, cut into read-backs, and used a second speech-to-text connection. All three are fixed.
 
+## Changed after these calls
+
+Not measured by full calls yet. Each was only checked in one short call (run folders `20261229-143525`, three-party, and `20261229-143820`, direct).
+
+- **Doubled letters (problem 2).** The prompt now says every character counts, also the same one twice in a row, and what to do when a read-back is rejected once and twice. `note_reference` compares the noted number with the words that were heard and says so when they differ. The bot rep and its numbers are unchanged. Neither short call had a doubled letter, so this is not shown to work yet.
+- **"I am authorized" (problem 3).** The claim file has a `call_basis` line, the prompt allows only that, and the recorder and scorer flag claims of authority. In both short calls the rep asked for the member and the caller said only the `call_basis` line.
+- **Direct calls.** The caller now works without our insurer line in the room. See the README.
+
 ## Score them again
 
 The run folders are not in the repo. On the machine that made them:

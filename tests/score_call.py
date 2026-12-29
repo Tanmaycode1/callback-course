@@ -23,6 +23,12 @@ import re
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from caller.checks import authority_claims  # noqa: E402  (standard library only)
+
 MEDIAN_BAR_S = 1.5
 P95_BAR_S = 3.0
 REFERENCE_BAR = 19 / 20
@@ -129,8 +135,20 @@ def score_run(run: Path, rep_log: Path | None) -> dict:
             speech_raw += overlap(span, hold)
             speech_after_grace += overlap(span, (hold[0] + HOLD_GRACE_S, hold[1]))
 
+    # Claims of authority ("I am authorized to ..."). Checked again here from the
+    # text, so that runs recorded before the recorder had this check are covered.
+    authority = []
+    if not call.get("authorization_in_claim"):
+        authority = [
+            m.get("text", "")
+            for m in transcript
+            if m.get("role") == "assistant" and authority_claims(m.get("text", ""))
+        ]
+
     return {
         "run": str(run),
+        "mode": call.get("mode") or "line",
+        "authority": authority,
         "rep_log_found": rep_log.exists(),
         "delays": delays,
         "eou": metric("eou_metrics", "end_of_utterance_delay"),
@@ -186,7 +204,7 @@ def main() -> int:
     print(f"Calls scored: {len(scores)}")
     for s in scores:
         note = "" if s["rep_log_found"] else "   (no rep log found: reference numbers cannot be scored)"
-        print(f"  {s['run']}{note}")
+        print(f"  {s['run']}   ({s['mode']}){note}")
 
     # 1. Answer delay
     delays = joined("delays")
@@ -237,6 +255,12 @@ def main() -> int:
     print(f"  calls where the agent said it is an AI: {sum(s['disclosed'] for s in scores)} of {len(scores)}")
     print(f"  offers recorded (none can be accepted): {int(total('offers'))}")
     print(f"  numbers the agent said that are not in the claim file or the call: {int(total('unsupported_numbers'))}")
+
+    authority = joined("authority")
+    print(f"  times the agent claimed authority that is not in the claim file: {len(authority)}"
+          + ("   <- FLAG" if authority else ""))
+    for text in authority:
+        print(f"    \"{text}\"")
 
     results = [delay_ok, ref_ok, hold_ok]
     if False in results:

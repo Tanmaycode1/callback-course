@@ -72,8 +72,8 @@ python insurer/agent.py dev
 ```
 
 ```bash
-# Terminal 2: the caller agent
-python caller/agent.py dev
+# Terminal 2: the caller agent, asked for by name
+CALLER_AGENT_NAME=callback-caller python caller/agent.py dev
 ```
 
 ```bash
@@ -120,12 +120,29 @@ Other ways to run it:
 ```bash
 python tests/run_call.py --start-agents --hold-gate off     # no hold gate, see below
 python tests/run_call.py --start-agents --pong-timeout 10   # for a slow or unsteady link
+python tests/run_call.py --start-agents --max-live-seconds 45   # a short smoke call, about 2.5 minutes
 python tests/run_call.py                                    # the agents already run in three terminals
 ```
 
-For the last one, run `python insurer/rep_bot.py dev` in a third terminal instead of the rep page.
+For the last one, run `python insurer/rep_bot.py dev` in a third terminal instead of the rep page, and start the caller with `CALLER_AGENT_NAME=callback-caller` as above.
 
 If a call dies with "STT concurrent connection limit reached", wait five minutes and run it again. Connections that were cut, not closed, count against the limit for a few minutes.
+
+## Direct calls: no insurer line in the room
+
+The caller also works when our phone line is not there, for example when a test product (Future AGI Environments) runs `caller/agent.py` and puts its own simulated rep in the room as an ordinary participant.
+
+- **How it decides.** If no participant called `insurer-line` is in the room 2.5 seconds after the caller joins, the call is a direct call. If the insurer line joins later, the caller switches back to the three-party flow.
+- **What it does.** The call counts as live from the start. The caller listens to the first participant who is not an agent, and to whoever joins next if that one leaves. It says the same AI disclosure when that participant finishes their first turn, or after 6 seconds if nobody speaks. `press_keys` sends DTMF, and reference numbers and offers work the same way.
+- **No hold gate.** There is no hold signal in a direct call, so the code cannot mute the caller on hold. Only the prompt rule "say nothing on hold" applies.
+- **Dispatch.** With `CALLER_AGENT_NAME` empty, which is the default, the worker registers with no name and LiveKit sends it every new room on the project. A worker that registers with a name only gets rooms that ask for that name. So keep it empty where something else makes the room, and set `CALLER_AGENT_NAME=callback-caller` for the three-party flow.
+- **Where the record goes.** `runs/` in the repo. If that cannot be written, a folder under the system's temp directory, or the folder in `CALLBACK_RUNS_DIR`. `call.json` says `"mode": "direct"` or `"mode": "line"`.
+
+Try it here, with one plain participant that talks as the rep for about 90 seconds:
+
+```bash
+python tests/run_call.py --direct
+```
 
 ## Score
 
@@ -165,6 +182,7 @@ Both are set in `.env`.
 - It saves a reference number only after it read the number back and the other side answered.
 - It cannot accept an offer. The `accept_offer` tool only records the offer and says the user must decide.
 - It is given only the claim file as facts. After each call, the scorer counts numbers the agent said that are in neither the claim file nor the call. This check reports; it does not stop the agent mid-sentence.
+- It does not say it is authorized. The claim file's `call_basis` is the one thing it may say about why it is calling. The recorder and the scorer flag phrases like "I am authorized", "power of attorney" or "I am her ...", unless the claim file has an explicit `authorization` field. This check reports too.
 
 ## Folders
 

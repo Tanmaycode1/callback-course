@@ -14,9 +14,26 @@ Rules that are enforced in this file, not only in the prompt:
   4. It cannot accept an offer. (accept_offer only records the offer.)
   5. Facts come from the claim file. The prompt holds only that file, and
      caller/metrics.py flags any number the agent says that is in neither
-     the file nor the call. This last check reports; it does not block.
+     the file nor the call, and any claim that it is "authorized". These
+     checks report; they do not block.
+
+Two kinds of call, picked automatically (CallerAgent.start_routing):
+
+  line    Our insurer phone line (identity "insurer-line") is in the room. It
+          publishes the line state (menu, hold, live) and the rules above use it.
+  direct  There is no insurer line: the other side is an ordinary participant,
+          for example a simulated rep that a test product puts in the room.
+          The call is live from the start. The caller listens to that
+          participant, says the same AI disclosure first, and all tools work.
+          There is no hold signal, so there is no hold gate; the prompt rule
+          about staying silent on hold still applies.
 
 Run:  python caller/agent.py dev
+
+Dispatch: with CALLER_AGENT_NAME empty (the default) the worker takes a job
+for every new room on the LiveKit project, which is what an environment that
+just puts the agent in a room needs. Set CALLER_AGENT_NAME=callback-caller for
+explicit dispatch by name; tests/run_call.py does this for its own agents.
 """
 
 from __future__ import annotations
@@ -60,10 +77,10 @@ from livekit.agents import (  # noqa: E402
 )
 from livekit.agents.beta.workflows.utils import DtmfEvent, dtmf_event_to_code  # noqa: E402
 
+from caller.checks import heard_reference, spaced  # noqa: E402
 from caller.metrics import CallRecorder, normalize_reference, spoken_to_reference  # noqa: E402
 from insurer.brand import INSURER_NAME  # noqa: E402
 from insurer.protocol import (  # noqa: E402
-    CALLER_AGENT_NAME,
     CALLER_IDENTITY,
     INSURER_IDENTITY,
     KEYPRESS_TOPIC,
@@ -91,6 +108,26 @@ TTS_MODEL = os.getenv("CALLER_TTS") or "rime/coda:astra"
 # signal = mute the agent while the line is not live, and ignore what it hears
 # on hold. off = no gate.
 HOLD_GATE = (os.getenv("HOLD_GATE") or "signal").strip().lower()
+
+MODE_LINE = "line"
+MODE_DIRECT = "direct"
+# How long to wait for our insurer line after joining before the call is
+# taken to be a direct one. If the line joins later, the caller switches back.
+DIRECT_DECIDE_S = 2.5
+# In a direct call the disclosure is said when the other side finishes its
+# first turn, or after this long if nobody has spoken.
+DIRECT_DISCLOSE_AFTER_S = 6.0
+# In a direct call, end the session when nobody has been there for this long.
+DIRECT_EMPTY_CLOSE_S = 30.0
+# The library closes the session when the participant it listens to leaves for
+# one of these reasons (voice/room_io/types.py, 1.9.7). That is switched off
+# here, because a direct call must be able to follow a new participant, and
+# done by hand for a line call in CallerAgent._on_participant_left.
+_LEFT_FOR_GOOD = (
+    rtc.DisconnectReason.CLIENT_INITIATED,
+    rtc.DisconnectReason.ROOM_DELETED,
+    rtc.DisconnectReason.USER_REJECTED,
+)
 
 # Same gap between keys as livekit.agents.beta.tools.send_dtmf.
 KEY_GAP_S = 0.3
@@ -145,8 +182,37 @@ def disclosure_text(claim: dict[str, Any]) -> str:
     )
 
 
-def build_instructions(claim: dict[str, Any]) -> str:
+def build_instructions(claim: dict[str, Any], *, direct: bool = False) -> str:
     patient = claim["patient"]["name"]
+    if direct:
+        menu_start = (
+            "- A person may answer straight away. Or the call may start with a recorded menu.\n"
+            "- Do not talk to a recorded menu."
+        )
+    else:
+        menu_start = "- The call starts with a recorded menu. Do not talk to it."
+    basis = claim.get("call_basis")
+    if claim.get("authorization"):
+        authority = (
+            "- If you are asked what right you have to call, state only what the "
+            "`authorization` field of the claim file says."
+        )
+    elif basis:
+        authority = (
+            f"- If the rep asks why you are calling for {patient}, what right you have to call, "
+            f'or asks to speak to {patient}: say only this fact: "{basis}"\n'
+            "- Never say you are authorized, that you have permission, consent, a power of "
+            f"attorney or any legal authority, or that you are {patient}'s representative or "
+            "relative. None of that is in the claim file.\n"
+            f"- If the rep needs more than that to talk to you, ask what exactly they need from "
+            f"{patient}, and say you will pass it on."
+        )
+    else:
+        authority = (
+            "- Never say you are authorized, that you have permission, consent, a power of "
+            f"attorney or any legal authority, or that you are {patient}'s representative or "
+            "relative. None of that is in the claim file."
+        )
     return f"""
 You are an AI assistant on a phone call to {INSURER_NAME}, a health insurer.
 You call on behalf of {patient}. You are not {patient}. You are not a human, and you say so if asked.
@@ -158,10 +224,10 @@ Your goal: {claim["what_the_patient_wants"]}
 - Write numbers as digits.
 
 # Phone menu
-- The call starts with a recorded menu. Do not talk to it.
+{menu_start}
 - Listen to the whole list of options before you press anything. Never press a key after hearing only the first option.
 - When the list has finished, pick the option that fits a refused claim and press it with `press_keys`.
-- If `press_keys` says the menu is still talking, wait for the menu to finish and press then.
+- If `press_keys` says the menu or the other side is still talking, wait for it to finish and press then.
 - When it asks for a number, send all the digits in one `press_keys` call and end with # if it asks for the pound key.
 
 # On hold
@@ -174,12 +240,16 @@ Your goal: {claim["what_the_patient_wants"]}
 - You may only state facts that are in the claim file below, or that the rep told you in this call.
 - Never guess or make up a fact, a date, an amount or a name.
 - If you are asked for something that is not in the claim file, say you do not have it and that you can ask {patient}.
+{authority}
 
 # Reference numbers
 - When the rep reads out a reference number, call `note_reference` with it.
 - If the rep spells it with words, like "E as in Echo" or "Sierra Foxtrot", the word is right: take the first letter of the word, even if the single letter sounded different.
-- Then read it back one character at a time and ask if it is correct.
-- When the rep says it is correct, call `save_reference`. If the rep corrects it, call `note_reference` again with the corrected number and read it back again.
+- Count every character. The same letter or digit can come twice in a row, and every time it is said is one more character: "K as in Kilo, K as in Kilo" is two letters, K K. Never join two into one, and never drop one.
+- Then read it back one character at a time, say how many characters that is, and ask if it is correct.
+- When the rep says it is correct, call `save_reference`.
+- If the rep says it is wrong, never read the same thing back again. If the rep said the number again, call `note_reference` with what you heard this time and read that back one character at a time. If the rep did not, ask how many characters the number has and ask the rep to spell each letter with a word. Then note it and read it back.
+- If the rep says it is wrong a second time, ask the rep to say the number slowly, one character at a time. Then note it and read it back again.
 - Before the call ends, ask for the rep's name and a reference number for this call.
 
 # Offers
@@ -203,6 +273,13 @@ class CallerAgent(Agent):
         self._transport = keypress_transport()
         self._line_state = STATE_MENU
         self._disclosed = False
+        # None until start_routing has decided: MODE_LINE or MODE_DIRECT.
+        self._mode: str | None = None
+        # Direct call: who the caller listens to, and the timers.
+        self._target: str | None = None
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        # What the other side said in its last few turns, for note_reference.
+        self._heard_recent: list[str] = []
         # The reference number waiting to be read back and confirmed.
         self._pending: dict[str, Any] | None = None
         # For the press_keys guard: is the line making sound, and when did it stop.
@@ -253,18 +330,169 @@ class CallerAgent(Agent):
                 session.clear_user_turn()
                 session.interrupt(force=True)
 
-        if live and not self._disclosed:
-            self._disclosed = True
-            handle = session.say(disclosure_text(self._claim), allow_interruptions=False)
-            self._recorder.event("disclosure", speech_id=handle.id)
+        if live:
+            self._disclose()
 
-            def _done(_: Any) -> None:
-                # If the rep hit "hold" before it finished, say it again next time.
-                if handle.interrupted:
-                    self._disclosed = False
-                    self._recorder.event("disclosure_cut_short", speech_id=handle.id)
+    def _disclose(self) -> None:
+        """Say the fixed AI disclosure, once. Code says it, not the model."""
+        if self._disclosed:
+            return
+        self._disclosed = True
+        handle = self.session.say(disclosure_text(self._claim), allow_interruptions=False)
+        self._recorder.event("disclosure", speech_id=handle.id)
 
-            handle.add_done_callback(_done)
+        def _done(_: Any) -> None:
+            # If the rep hit "hold" before it finished, say it again next time.
+            if handle.interrupted:
+                self._disclosed = False
+                self._recorder.event("disclosure_cut_short", speech_id=handle.id)
+
+        handle.add_done_callback(_done)
+
+    # -- line call or direct call ----------------------------------------------------
+
+    def start_routing(self) -> None:
+        """Decide what kind of call this is, and keep deciding as people come and go."""
+        room = self._room
+        room.on("participant_connected", self._on_participant_joined)
+        room.on("participant_disconnected", self._on_participant_left)
+        room.on("participant_attributes_changed", self._on_attributes)
+        if INSURER_IDENTITY in room.remote_participants:
+            self._enter_line_mode()
+        else:
+            self._start_task("decide", self._decide_direct_later())
+
+    def stop_routing(self) -> None:
+        for task in self._tasks.values():
+            task.cancel()
+        self._tasks.clear()
+
+    def _start_task(self, name: str, coro: Any) -> None:
+        self._stop_task(name)
+        task = asyncio.create_task(coro, name=f"caller-{name}")
+        self._tasks[name] = task
+
+        def _done(t: asyncio.Task[None]) -> None:
+            if self._tasks.get(name) is t:
+                del self._tasks[name]
+            if not t.cancelled() and t.exception() is not None:
+                logger.error("caller task %s failed", name, exc_info=t.exception())
+
+        task.add_done_callback(_done)
+
+    def _stop_task(self, name: str) -> None:
+        task = self._tasks.pop(name, None)
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _decide_direct_later(self) -> None:
+        await asyncio.sleep(DIRECT_DECIDE_S)
+        if self._mode is None and INSURER_IDENTITY not in self._room.remote_participants:
+            self._enter_direct_mode()
+
+    def _insurer_state(self) -> str:
+        insurer = self._room.remote_participants.get(INSURER_IDENTITY)
+        return (insurer.attributes.get(LINE_STATE_ATTR) if insurer else None) or STATE_MENU
+
+    def _enter_line_mode(self) -> None:
+        was_direct = self._mode == MODE_DIRECT
+        for name in ("decide", "disclose", "empty"):
+            self._stop_task(name)
+        self._mode = MODE_LINE
+        self._target = None
+        self._recorder.set_mode(MODE_LINE)
+        if was_direct:
+            # The insurer line came late. Start over as a line call: the rep
+            # has not picked up yet, so the disclosure is still to be said.
+            self._disclosed = False
+            self._start_task("instructions", self.update_instructions(build_instructions(self._claim)))
+        self.on_line_state(self._insurer_state())
+
+    def _enter_direct_mode(self) -> None:
+        self._mode = MODE_DIRECT
+        self._recorder.set_mode(MODE_DIRECT)
+        # There is no menu or hold signal. The call counts as live from here.
+        self._line_state = STATE_LIVE
+        self._recorder.set_line_state(STATE_LIVE)
+        self.session.output.set_audio_enabled(True)
+        self._start_task(
+            "instructions", self.update_instructions(build_instructions(self._claim, direct=True))
+        )
+        self._retarget()
+
+    def _pick_target(self) -> rtc.RemoteParticipant | None:
+        """The first participant who is not an agent. Failing that, the first agent."""
+        others = [
+            p for p in self._room.remote_participants.values() if p.identity != INSURER_IDENTITY
+        ]
+        if self._target is not None:
+            current = next((p for p in others if p.identity == self._target), None)
+            if current is not None and current.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT:
+                return current
+        people = [p for p in others if p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT]
+        return (people or others or [None])[0]
+
+    def _retarget(self) -> None:
+        """Direct call: listen to whoever is there now."""
+        target = self._pick_target()
+        if target is None:
+            if self._target is not None or "empty" not in self._tasks:
+                self._target = None
+                self._recorder.event("direct_nobody_there")
+                self._start_task("empty", self._close_if_still_empty())
+            return
+        self._stop_task("empty")
+        if target.identity == self._target:
+            return
+        self._target = target.identity
+        self.session.room_io.set_participant(target.identity)
+        self._recorder.event(
+            "direct_listening_to",
+            identity=target.identity,
+            participant_kind=rtc.ParticipantKind.Name(target.kind),
+        )
+        if not self._disclosed:
+            self._start_task("disclose", self._disclose_if_nobody_speaks())
+
+    async def _disclose_if_nobody_speaks(self) -> None:
+        await asyncio.sleep(DIRECT_DISCLOSE_AFTER_S)
+        while not self._disclosed and self._mode == MODE_DIRECT:
+            # If the other side is talking, on_user_turn_completed says it when they stop.
+            if not self._line_talking and time.monotonic() - self._line_quiet_since >= 1.5:
+                self._recorder.event("disclosure_after_silence")
+                self._disclose()
+                return
+            await asyncio.sleep(0.2)
+
+    async def _close_if_still_empty(self) -> None:
+        await asyncio.sleep(DIRECT_EMPTY_CLOSE_S)
+        if self._mode == MODE_DIRECT and self._pick_target() is None:
+            self._recorder.event("other_side_left", why="nobody came back")
+            self.session.shutdown(drain=False)
+
+    def _on_participant_joined(self, participant: rtc.RemoteParticipant) -> None:
+        if participant.identity == INSURER_IDENTITY:
+            if self._mode != MODE_LINE:
+                self._enter_line_mode()
+        elif self._mode == MODE_DIRECT:
+            self._retarget()
+
+    def _on_participant_left(self, participant: rtc.RemoteParticipant) -> None:
+        if self._mode == MODE_DIRECT:
+            self._retarget()
+        elif self._mode == MODE_LINE:
+            listening_to = REP_IDENTITY if self._line_state == STATE_LIVE else INSURER_IDENTITY
+            if participant.identity == listening_to and participant.disconnect_reason in _LEFT_FOR_GOOD:
+                self._recorder.event("other_side_left", identity=participant.identity)
+                self.session.shutdown(drain=False)
+
+    def _on_attributes(self, changed: dict[str, str], participant: rtc.Participant) -> None:
+        if participant.identity != INSURER_IDENTITY or LINE_STATE_ATTR not in changed:
+            return
+        if self._mode != MODE_LINE:
+            self._enter_line_mode()
+        else:
+            self.on_line_state(changed[LINE_STATE_ATTR])
 
     def on_user_state(self, ev: UserStateChangedEvent) -> None:
         """Track whether the other side is making sound. Used by the press_keys guard."""
@@ -276,9 +504,26 @@ class CallerAgent(Agent):
     async def on_user_turn_completed(
         self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
     ) -> None:
+        text = new_message.text_content or ""
+        self._heard_recent = (self._heard_recent + [text])[-3:]
+        if self._mode == MODE_DIRECT:
+            if not self._disclosed:
+                # The first thing the other side hears is the disclosure, said
+                # by code. Keep what they said, so the next reply can answer it.
+                # (StopResponse drops the message, so it is added by hand.)
+                chat_ctx = self.chat_ctx.copy()
+                chat_ctx.insert(new_message)
+                await self.update_chat_ctx(chat_ctx)
+                self._recorder.record_item(new_message)
+                self._stop_task("disclose")
+                self._disclose()
+                raise StopResponse()
+            return
+        if self._mode is None:
+            raise StopResponse()  # not decided yet what kind of call this is
         if HOLD_GATE == "signal" and self._line_state == STATE_HOLD:
             # The hold gate: hold music and "please stay on the line" get no answer.
-            self._recorder.event("ignored_on_hold", text=new_message.text_content or "")
+            self._recorder.event("ignored_on_hold", text=text)
             raise StopResponse()
 
     async def llm_node(
@@ -347,11 +592,19 @@ class CallerAgent(Agent):
         keys = keys.replace(" ", "")
         if not keys or any(k not in "0123456789*#" for k in keys):
             return ToolResult("Not sent. Keys may only be 0-9, * and #.")
-        if self._line_state != STATE_MENU:
+        direct = self._mode == MODE_DIRECT
+        if not direct and self._line_state != STATE_MENU:
             self._recorder.event("keypress_blocked", keys=keys)
             return ToolResult("Not sent. There is no phone menu on the line now.")
         quiet_for = time.monotonic() - self._line_quiet_since
-        if self._line_talking or quiet_for < MENU_QUIET_S:
+        if direct and self._line_talking:
+            # No menu signal in a direct call. Only refuse while the other side is talking.
+            self._recorder.event("keypress_blocked", keys=keys, why="other_side_talking")
+            return ToolResult(
+                "Not sent. The other side is still talking. Say nothing, wait until it "
+                "has finished, then press."
+            )
+        if not direct and (self._line_talking or quiet_for < MENU_QUIET_S):
             # The menu is still listing options. A key now would answer half a menu.
             self._recorder.event(
                 "keypress_blocked",
@@ -372,7 +625,8 @@ class CallerAgent(Agent):
                 await local.publish_data(
                     json.dumps({"digit": key}),
                     reliable=True,
-                    destination_identities=[INSURER_IDENTITY],
+                    # A direct call has no insurer line: send to everyone.
+                    destination_identities=[] if direct else [INSURER_IDENTITY],
                     topic=KEYPRESS_TOPIC,
                 )
             await asyncio.sleep(KEY_GAP_S)
@@ -388,19 +642,55 @@ class CallerAgent(Agent):
             number: The reference number exactly as you heard it, for example "KT-48213".
             said_by: The name of the person who read it out, or "rep" if you do not know it.
         """
+        normalized = normalize_reference(number)
+        previous = self._pending
+        # Noted again after a read-back that the other person answered: that
+        # read-back was rejected. Count it, to change approach the second time.
+        rejections = 0
+        if previous is not None:
+            rejections = previous["rejections"]
+            if previous["readbacks"] > 0 and previous["replies_after_readback"] > 0:
+                rejections += 1
         self._pending = {
             "number": number,
-            "normalized": normalize_reference(number),
+            "normalized": normalized,
             "said_by": said_by,
             "readbacks": 0,
             "readback_text": "",
             "replies_after_readback": 0,
+            "rejections": rejections,
         }
-        self._recorder.reference("noted", number, said_by)
-        return (
-            "Noted, not saved yet. Now read it back one character at a time and ask if it is "
-            "correct. Call save_reference only after the other person says it is correct."
+        self._recorder.reference("noted", number, said_by, rejections=rejections)
+
+        parts = ["Noted, not saved yet."]
+        # Compare with the words that were heard. This catches a character that
+        # was dropped or joined, such as a letter that was said twice.
+        heard = heard_reference(self._heard_recent, number)
+        if heard is not None:
+            self._recorder.event("reference_differs_from_heard", noted=number, heard=heard)
+            parts.append(
+                f"Check first: the words you heard spell {spaced(heard)} ({len(heard)} characters), "
+                f"but you noted {spaced(number)} ({len(normalized)} characters). A letter or digit "
+                "that is said twice in a row is two characters. If what you heard is right, call "
+                f"note_reference again with {heard}."
+            )
+        if rejections >= 2:
+            parts.append(
+                "The rep has said your read-back was wrong twice. If you are not sure of every "
+                "character, do not read it back yet: ask the rep to say the number slowly, one "
+                "character at a time, then note it again."
+            )
+        elif rejections == 1:
+            parts.append(
+                "Your last read-back was wrong, so do not say the same thing again. If the rep "
+                "says it is wrong once more, ask the rep to say it slowly, one character at a time."
+            )
+        parts.append(
+            f"Now read it back one character at a time, like this: {spaced(number)}. Say that it "
+            f"is {len(normalized)} characters and ask if it is correct. Call save_reference only "
+            "after the other person says it is correct."
         )
+        return " ".join(parts)
 
     @function_tool
     async def save_reference(self, context: RunContext, number: str, said_by: str) -> str:
@@ -448,11 +738,25 @@ class CallerAgent(Agent):
 server = AgentServer()
 
 
+def dispatch_name() -> str:
+    """The name the worker registers under. Empty means automatic dispatch.
+
+    In livekit-agents 1.9.7 (worker.py) a worker that registers with an
+    agent_name only gets jobs that ask for that name: LiveKit never sends it a
+    room by itself. A worker with no name gets a job for every new room. An
+    environment that just puts the agent in a room needs the second kind, so
+    that is the default. For explicit dispatch by name, set
+    CALLER_AGENT_NAME=callback-caller (tests/run_call.py does). The library's
+    own LIVEKIT_AGENT_NAME and LIVEKIT_AGENT_NAME_OVERRIDE work as well.
+    """
+    return (os.getenv("CALLER_AGENT_NAME") or "").strip()
+
+
 async def on_request(req: JobRequest) -> None:
     await req.accept(identity=CALLER_IDENTITY, name="Caller agent")
 
 
-@server.rtc_session(agent_name=CALLER_AGENT_NAME, on_request=on_request)
+@server.rtc_session(agent_name=dispatch_name(), on_request=on_request)
 async def entrypoint(ctx: JobContext) -> None:
     ctx.log_context_fields = {"room": ctx.room.name}
     await ctx.connect()
@@ -469,7 +773,7 @@ async def entrypoint(ctx: JobContext) -> None:
             "keypress_transport": keypress_transport(),
         },
     )
-    logger.info("recording this call to %s", recorder.dir)
+    logger.info("recording this call to %s", recorder.dir or "nowhere (no folder could be written)")
 
     session: AgentSession = AgentSession(
         stt=STT_MODEL,
@@ -489,6 +793,7 @@ async def entrypoint(ctx: JobContext) -> None:
     session.on("user_state_changed", agent.on_user_state)
 
     async def _on_shutdown() -> None:
+        agent.stop_routing()
         recorder.close()
 
     ctx.add_shutdown_callback(_on_shutdown)
@@ -498,25 +803,17 @@ async def entrypoint(ctx: JobContext) -> None:
         room=ctx.room,
         room_options=room_io.RoomOptions(
             text_input=False,
-            # The insurer line is an agent participant, so AGENT must be allowed.
+            # Listen to nobody until start_routing has decided who the other
+            # side is: the insurer line, or in a direct call whoever is there.
             participant_identity=INSURER_IDENTITY,
-            participant_kinds=[
-                rtc.ParticipantKind.PARTICIPANT_KIND_AGENT,
-                rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
-            ],
+            # Every kind: the insurer line is an agent, the rep page a standard
+            # participant, and a direct call may bring a phone (SIP) participant.
+            participant_kinds=list(rtc.ParticipantKind.values()),
+            # Handled in CallerAgent._on_participant_left (see _LEFT_FOR_GOOD).
+            close_on_disconnect=False,
         ),
     )
-
-    def _insurer_state() -> str:
-        insurer = ctx.room.remote_participants.get(INSURER_IDENTITY)
-        return (insurer.attributes.get(LINE_STATE_ATTR) if insurer else None) or STATE_MENU
-
-    def _on_attributes(changed: dict[str, str], participant: rtc.Participant) -> None:
-        if participant.identity == INSURER_IDENTITY and LINE_STATE_ATTR in changed:
-            agent.on_line_state(changed[LINE_STATE_ATTR])
-
-    ctx.room.on("participant_attributes_changed", _on_attributes)
-    agent.on_line_state(_insurer_state())
+    agent.start_routing()
 
 
 if __name__ == "__main__":

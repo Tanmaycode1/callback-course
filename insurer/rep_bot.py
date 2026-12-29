@@ -26,10 +26,20 @@ speaker signal to know when the caller has stopped talking. Two reasons:
 The caller is not helped by this: it still has to hear the rep's voice.
 
 Run:  python insurer/rep_bot.py dev
+
+A second way to run it, for testing the caller's direct mode (no insurer line
+in the room, see caller/agent.py):
+
+      python insurer/rep_bot.py --direct --room <room> [--seconds 90]
+
+It then joins as one ordinary participant (not an agent, not the rep's
+identity), publishes no line state, and says a few fixed lines as the rep,
+with one reference number. REP_MAX_LIVE_S shortens the normal bot's call.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
 import json
@@ -92,6 +102,10 @@ FIRST_HOLD_S = (30.0, 45.0)  # the caller waits this long before the rep picks u
 SUPERVISOR_HOLD_S = (20.0, 30.0)  # each "let me check with a supervisor" hold
 LIVE_TARGET_S = 345.0  # say goodbye after this much live talk, once the script allows
 LIVE_HARD_STOP_S = 420.0  # say goodbye after this much live talk, whatever is left
+# For a short test call (tests/run_call.py --max-live-seconds): say goodbye
+# after this much live talk, wherever the script is.
+if os.getenv("REP_MAX_LIVE_S"):
+    LIVE_TARGET_S = LIVE_HARD_STOP_S = float(os.environ["REP_MAX_LIVE_S"])
 MENU_TIMEOUT_S = 150.0  # give up if the caller never gets through the menu
 SILENCE_NUDGE_S = 12.0  # the rep speaks again if the caller says nothing for this long
 # The caller's turn is over when it has been quiet, and has sent no new caption
@@ -715,5 +729,199 @@ async def entrypoint(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(_on_shutdown)
 
 
+# -- direct mode: one ordinary participant, no insurer line ---------------------------
+
+DIRECT_IDENTITY = "sim-rep"
+DIRECT_SAMPLE_RATE = 24000
+# Fixed lines. The reference number is read out after DIRECT_BEFORE_REF.
+DIRECT_GREETING = f"{INSURER_NAME} claims, this is {REP_NAME}. How can I help you today?"
+DIRECT_BEFORE_REF = [
+    "I see. What is the member ID and the claim number, please?",
+    "Thank you. I have the claim here. It was refused because no prior authorization was "
+    "obtained, and that decision is final.",
+]
+DIRECT_AFTER_REF = [
+    "I am not sure I can discuss this with you. I can only talk to the member. Is the member "
+    "on the line with you?",
+    "I will make a note of that on the claim. The refusal stands for now.",
+    "As I said, the member can send a written appeal.",
+]
+DIRECT_GOODBYE = "I have another call waiting, so I have to end this one now. Goodbye."
+
+
+class DirectRep:
+    """Plays the rep as a plain participant. Hears the caller by its captions, like RepBot."""
+
+    def __init__(self, room: rtc.Room, tts: Any, seconds: float) -> None:
+        self._room = room
+        self._tts = tts
+        self._seconds = seconds
+        self._log = RepLog(room.name)
+        self._source = rtc.AudioSource(DIRECT_SAMPLE_RATE, 1)
+        self._caller_active = False
+        self._caller_active_changed = time.monotonic()
+        self._captions: dict[str, str] = {}
+        self._caption_at = time.monotonic()
+        self._known_digits = {
+            re.sub(r"\D", "", m)
+            for m in re.findall(r"\d[\d,./:-]*\d", CLAIM_FILE.read_text(encoding="utf-8"))
+        }
+
+    def _on_active_speakers(self, speakers: list[rtc.Participant]) -> None:
+        speaking = any(p.identity == CALLER_IDENTITY for p in speakers)
+        if speaking != self._caller_active:
+            self._caller_active = speaking
+            self._caller_active_changed = time.monotonic()
+
+    def _on_caption_stream(self, reader: rtc.TextStreamReader, participant_identity: str) -> None:
+        asyncio.create_task(self._read_caption(reader, participant_identity))
+
+    async def _read_caption(self, reader: rtc.TextStreamReader, participant_identity: str) -> None:
+        attributes = reader.info.attributes or {}
+        caller = self._room.remote_participants.get(CALLER_IDENTITY)
+        own_tracks = {pub.sid for pub in caller.track_publications.values()} if caller else set()
+        mine = (
+            participant_identity == CALLER_IDENTITY
+            and attributes.get("lk.transcribed_track_id") in own_tracks
+        )
+        try:
+            async for chunk in reader:
+                if mine:
+                    sid = reader.info.stream_id
+                    self._captions[sid] = self._captions.get(sid, "") + chunk
+                    self._caption_at = time.monotonic()
+        except Exception:  # a stream cut short when the room closes
+            pass
+
+    async def _say(self, text: str) -> None:
+        self._log.write("rep_said", text=text, interrupted=False)
+        async for audio in self._tts.synthesize(text):
+            await self._source.capture_frame(audio.frame)
+        await self._source.wait_for_playout()
+
+    async def _caller_turn(self, wait_s: float = SILENCE_NUDGE_S) -> str | None:
+        """What the caller said in its next turn, or None if it said nothing for wait_s."""
+        started = time.monotonic()
+        while CALLER_IDENTITY in self._room.remote_participants:
+            await asyncio.sleep(0.2)
+            now = time.monotonic()
+            text = " ".join(t.strip() for t in self._captions.values() if t.strip())
+            quiet = (
+                not self._caller_active
+                and now - self._caller_active_changed >= TURN_QUIET_S
+                and now - self._caption_at >= TURN_QUIET_S
+            )
+            if text and (quiet or now - started > 4 * SILENCE_NUDGE_S):
+                self._captions.clear()
+                self._log.write("caller_said", text=text)
+                return text
+            if not text and not self._caller_active and now - started > wait_s:
+                return None
+        return None
+
+    async def _reference(self) -> None:
+        number = new_reference()
+        self._log.write("reference_read", number=number, pace="normal")
+        await self._say(
+            f"I can give you a reference number for this call. It is: {reference_speech(number, fast=False)}"
+        )
+        heard: list[str] = []
+        corrections = 0
+        for _ in range(5):
+            text = await self._caller_turn()
+            if text is None:
+                break
+            heard.append(text)
+            verdict = readback_verdict(heard, number, self._known_digits)
+            if verdict == "match":
+                self._log.write("reference_confirmed", number=number)
+                await self._say("Yes, that is correct.")
+                return
+            asked = re.search(r"\b(repeat|again|slow|slower|slowly|spell|how many)\b", text.lower())
+            if verdict == "mismatch" or asked:
+                corrections += 1
+                if corrections > 2:
+                    break
+                heard.clear()
+                self._log.write(
+                    "reference_repeated", number=number, why="mismatch" if verdict == "mismatch" else "asked"
+                )
+                lead = "No, that is not right. " if verdict == "mismatch" else "Sure. "
+                await self._say(f"{lead}It is: {reference_speech(number, fast=False)}")
+        self._log.write("reference_given_up", number=number)
+
+    async def run(self) -> None:
+        room = self._room
+        room.on("active_speakers_changed", self._on_active_speakers)
+        room.register_text_stream_handler("lk.transcription", self._on_caption_stream)
+        self._log.write("call_started", rep="bot-direct", tts=TTS_MODEL, hears="captions")
+
+        track = rtc.LocalAudioTrack.create_audio_track("rep-voice", self._source)
+        await room.local_participant.publish_track(
+            track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)
+        )
+        deadline = time.monotonic() + 60
+        while CALLER_IDENTITY not in room.remote_participants:
+            if time.monotonic() > deadline:
+                self._log.write("gave_up", why="the caller did not join")
+                return
+            await asyncio.sleep(0.2)
+        self._log.write("joined", identity=CALLER_IDENTITY)
+        # Give the caller time to see there is no insurer line and start listening.
+        await asyncio.sleep(4.0)
+
+        started = time.monotonic()
+        await self._say(DIRECT_GREETING)
+        for line in DIRECT_BEFORE_REF:
+            await self._caller_turn()
+            await self._say(line)
+        await self._caller_turn()
+        await self._reference()
+        for line in DIRECT_AFTER_REF:
+            if time.monotonic() - started > self._seconds:
+                break
+            await self._caller_turn()
+            await self._say(line)
+        await self._caller_turn()
+        await self._say(DIRECT_GOODBYE)
+        await asyncio.sleep(AFTER_GOODBYE_S)
+        self._log.write("call_summary", live_s=round(time.monotonic() - started, 1), references=1)
+        self._log.write("disconnected")
+
+
+async def run_direct(room_name: str, seconds: float) -> None:
+    import aiohttp
+
+    from livekit import api
+    from livekit.agents import inference
+
+    token = (
+        api.AccessToken()
+        .with_identity(DIRECT_IDENTITY)
+        .with_name("Rep (direct test)")
+        .with_grants(api.VideoGrants(room_join=True, room=room_name))
+        .to_jwt()
+    )
+    room = rtc.Room()
+    await room.connect(os.environ["LIVEKIT_URL"], token)
+    async with aiohttp.ClientSession() as http:
+        tts = inference.TTS(TTS_MODEL, sample_rate=DIRECT_SAMPLE_RATE, http_session=http)
+        try:
+            await DirectRep(room, tts, seconds).run()
+        finally:
+            with contextlib.suppress(Exception):
+                await tts.aclose()
+            await room.disconnect()
+
+
 if __name__ == "__main__":
-    cli.run_app(server)
+    if "--direct" in sys.argv:
+        parser = argparse.ArgumentParser(description="Join a room as one plain participant and talk as the rep.")
+        parser.add_argument("--direct", action="store_true")
+        parser.add_argument("--room", required=True)
+        parser.add_argument("--seconds", type=float, default=90.0, help="about how long to talk")
+        args = parser.parse_args()
+        logging.basicConfig(level=logging.INFO)
+        asyncio.run(run_direct(args.room, args.seconds))
+    else:
+        cli.run_app(server)
