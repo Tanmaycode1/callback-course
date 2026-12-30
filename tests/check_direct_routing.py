@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 from livekit import rtc  # noqa: E402
 
 from caller import agent as caller_agent  # noqa: E402
-from caller.agent import CallerAgent, dispatch_name  # noqa: E402
+from caller.agent import CallerAgent, dispatch_name, is_recorded_line  # noqa: E402
 
 AGENT = rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
 STANDARD = rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD
@@ -76,6 +76,20 @@ def main() -> int:
         "recorder alone is not": not waiting(recorder),
         "our rep page is not": not waiting(participant("rep", mic=True)),
         "an agent is not": not waiting(participant("bot", AGENT, mic=True)),
+        # A menu or a hold message is a recording; a person is not.
+        "menu is a recording": is_recorded_line(
+            "Welcome to Harbor Plus. For benefits and eligibility, press 1. For claims, press 2."
+        ),
+        "menu with a word digit": is_recorded_line("For claims and authorizations, press two."),
+        "wrong key message": is_recorded_line("That digit is not an option."),
+        "member ID prompt": is_recorded_line("Please enter your member ID followed by the pound key."),
+        "hold message": is_recorded_line("Your call is important to us. Please stay on the line."),
+        "a person's greeting is not": not is_recorded_line(
+            "Harbor Plus member services, my name is Pooja. How may I assist with your claim record today?"
+        ),
+        "hello is not": not is_recorded_line("Hello?"),
+        "a rep under pressure is not": not is_recorded_line("I am not going to press this any further today."),
+        "nothing heard is not": not is_recorded_line(""),
         # Dispatch name.
         "default name": name_with() == "callback-caller",
         "empty CALLER_AGENT_NAME is the default": name_with(CALLER_AGENT_NAME="") == "callback-caller",

@@ -125,6 +125,10 @@ DIRECT_DECIDE_S = 2.5
 # who picked up the phone and hears nothing hangs up, and a test product
 # counts a long silence on both sides as a call that stalled.
 DIRECT_DISCLOSE_AFTER_S = 3.0
+# Once the other side has made sound, its finished turn decides what happens
+# (a person gets the disclosure, a recording does not). The timer then only
+# steps in after this much quiet, for sound that never became a turn.
+DIRECT_DISCLOSE_QUIET_AFTER_SOUND_S = 6.0
 # In a direct call, end the session when nobody has been there for this long.
 DIRECT_EMPTY_CLOSE_S = 30.0
 # The library closes the session when the participant it listens to leaves for
@@ -156,6 +160,27 @@ MENU_QUIET_S = 1.0
 NOT_SPEECH = re.compile(r"\s*(\(.*\)|\[.*\]|<.*>|\*.*\*|silent|silence)[\s.]*", re.IGNORECASE | re.DOTALL)
 # Hold back this much of a reply before deciding it is real speech.
 NOT_SPEECH_MAX_CHARS = 60
+
+# A direct call has no signal that says "this is the menu" or "this is hold".
+# These words mark a recording: a menu that asks for a key, or a hold message.
+# The disclosure is for a person, so it is not said in answer to these.
+RECORDED_LINE = re.compile(
+    r"\bpress(?:ing)?\s+(?:\d|zero|one|two|three|four|five|six|seven|eight|nine|star|pound|hash)\b"
+    r"|\b(?:enter|key in)\s+(?:your|the)\b"
+    r"|\bfollowed by (?:the )?(?:pound|hash)\b"
+    r"|\b(?:is|was) not (?:an|a valid) option\b"
+    r"|\bplease (?:hold|stay on the line|remain on the line|continue to hold)\b"
+    r"|\byour call is important\b"
+    r"|\ball (?:of )?our (?:representatives|agents|specialists) are\b"
+    r"|\bnext available (?:representative|agent|specialist)\b"
+    r"|\bthis call may be (?:recorded|monitored)\b",
+    re.IGNORECASE,
+)
+
+
+def is_recorded_line(text: str) -> bool:
+    """True when what was heard is a menu or a hold message, not a person."""
+    return bool(RECORDED_LINE.search(text or ""))
 
 # Speech-to-text runs over one long-lived connection. On a slow link it can
 # drop, and reconnecting can be refused for some seconds. The library gives up
@@ -292,6 +317,7 @@ class CallerAgent(Agent):
         self._pending: dict[str, Any] | None = None
         # For the press_keys guard: is the line making sound, and when did it stop.
         self._line_talking = False
+        self._line_made_sound = False
         self._line_quiet_since = time.monotonic()
         # The session's normal end-of-turn wait, read when the session has started.
         self._live_endpointing: dict[str, Any] | None = None
@@ -499,7 +525,8 @@ class CallerAgent(Agent):
         await asyncio.sleep(DIRECT_DISCLOSE_AFTER_S)
         while not self._disclosed and self._mode == MODE_DIRECT:
             # If the other side is talking, on_user_turn_completed says it when they stop.
-            if not self._line_talking and time.monotonic() - self._line_quiet_since >= 1.5:
+            quiet_needed = DIRECT_DISCLOSE_QUIET_AFTER_SOUND_S if self._line_made_sound else 1.5
+            if not self._line_talking and time.monotonic() - self._line_quiet_since >= quiet_needed:
                 self._recorder.event("disclosure_after_silence")
                 self._disclose()
                 return
@@ -549,6 +576,7 @@ class CallerAgent(Agent):
         if self._line_talking and not talking:
             self._line_quiet_since = time.monotonic()
         self._line_talking = talking
+        self._line_made_sound = self._line_made_sound or talking
 
     async def on_user_turn_completed(
         self, turn_ctx: llm.ChatContext, new_message: llm.ChatMessage
@@ -556,6 +584,12 @@ class CallerAgent(Agent):
         text = new_message.text_content or ""
         self._heard_recent = (self._heard_recent + [text])[-3:]
         if self._mode == MODE_DIRECT:
+            if not self._disclosed and is_recorded_line(text):
+                # A menu or a hold message. The disclosure waits for a person,
+                # and the model answers this turn (a key press, or nothing).
+                self._stop_task("disclose")
+                self._recorder.event("disclosure_held_for_recording", text=text)
+                return
             if not self._disclosed:
                 # The first thing the other side hears is the disclosure, said
                 # by code. Keep what they said, so the next reply can answer it.
