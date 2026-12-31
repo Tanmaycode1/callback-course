@@ -1,0 +1,135 @@
+{
+  "id": "case-offer-gate",
+  "name": "Case: pause for a person when an offer comes in",
+  "nodes": [
+    {
+      "id": "call_result",
+      "kind": "input"
+    },
+    {
+      "id": "offer_check",
+      "kind": "decision"
+    },
+    {
+      "id": "patient_decides",
+      "kind": "approval",
+      "config": {
+        "approvalId": "offer-decision",
+        "reason": "The insurer made an offer. The agent may not accept it. Mira Vance must decide."
+      }
+    },
+    {
+      "id": "act_on_yes",
+      "kind": "agent",
+      "config": {
+        "agent": {
+          "id": "decision-recorder",
+          "name": "Decision recorder (echo)",
+          "instructions": "Record the patient's decision on the offer. Echo model: it repeats its input, so the output shows exactly what reached this step.",
+          "model": "echo",
+          "description": "Course test agent. Runs only after a person approved.",
+          "tools": [],
+          "skills": [],
+          "guardrails": [
+            {
+              "id": "no-secrets",
+              "description": "Never reveal credentials, raw tokens, private keys, or hidden system data.",
+              "severity": "block",
+              "builtin": "secrets"
+            },
+            {
+              "id": "approval-for-external-actions",
+              "description": "Require explicit approval before external side effects, commitments, sends, deletes, purchases, or policy-sensitive changes.",
+              "severity": "warn"
+            }
+          ],
+          "sandbox": {
+            "mode": "local",
+            "root": ".omega/workspace",
+            "network": "none",
+            "timeoutMs": 60000,
+            "inheritEnv": false,
+            "commandAllowlist": [
+              "node",
+              "python3"
+            ]
+          },
+          "metadata": {
+            "omegaInit": {
+              "source": "omega init",
+              "brief": "Build a reliable local agent for Case Agent.",
+              "generatedAt": "2026-12-31T06:37:04.413Z",
+              "sandboxMode": "local",
+              "project": "declared-agent"
+            },
+            "omegaSchemaVersion": "2026-05-25",
+            "omegaSchemaArtifactKind": "agent_spec",
+            "note": "Invented course material."
+          }
+        }
+      }
+    },
+    {
+      "id": "accepted",
+      "kind": "output"
+    },
+    {
+      "id": "declined",
+      "kind": "output"
+    },
+    {
+      "id": "no_offer",
+      "kind": "output"
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "call_result",
+      "target": "offer_check",
+      "kind": "next"
+    },
+    {
+      "id": "e2",
+      "source": "offer_check",
+      "target": "patient_decides",
+      "kind": "branch",
+      "condition": {
+        "path": "output.event",
+        "equals": "offer_received"
+      }
+    },
+    {
+      "id": "e3",
+      "source": "offer_check",
+      "target": "no_offer",
+      "kind": "fallback"
+    },
+    {
+      "id": "e4",
+      "source": "patient_decides",
+      "target": "act_on_yes",
+      "kind": "branch",
+      "condition": {
+        "path": "output.approved",
+        "equals": true
+      }
+    },
+    {
+      "id": "e5",
+      "source": "patient_decides",
+      "target": "declined",
+      "kind": "branch",
+      "condition": {
+        "path": "output.approved",
+        "equals": false
+      }
+    },
+    {
+      "id": "e6",
+      "source": "act_on_yes",
+      "target": "accepted",
+      "kind": "next"
+    }
+  ]
+}

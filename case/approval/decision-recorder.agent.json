@@ -1,0 +1,45 @@
+{
+  "id": "decision-recorder",
+  "name": "Decision recorder (echo)",
+  "instructions": "Record the patient's decision on the offer. Echo model: it repeats its input, so the output shows exactly what reached this step.",
+  "model": "echo",
+  "description": "Course test agent. Runs only after a person approved.",
+  "tools": [],
+  "skills": [],
+  "guardrails": [
+    {
+      "id": "no-secrets",
+      "description": "Never reveal credentials, raw tokens, private keys, or hidden system data.",
+      "severity": "block",
+      "builtin": "secrets"
+    },
+    {
+      "id": "approval-for-external-actions",
+      "description": "Require explicit approval before external side effects, commitments, sends, deletes, purchases, or policy-sensitive changes.",
+      "severity": "warn"
+    }
+  ],
+  "sandbox": {
+    "mode": "local",
+    "root": ".omega/workspace",
+    "network": "none",
+    "timeoutMs": 60000,
+    "inheritEnv": false,
+    "commandAllowlist": [
+      "node",
+      "python3"
+    ]
+  },
+  "metadata": {
+    "omegaInit": {
+      "source": "omega init",
+      "brief": "Build a reliable local agent for Case Agent.",
+      "generatedAt": "2026-12-31T06:37:04.413Z",
+      "sandboxMode": "local",
+      "project": "declared-agent"
+    },
+    "omegaSchemaVersion": "2026-05-25",
+    "omegaSchemaArtifactKind": "agent_spec",
+    "note": "Invented course material."
+  }
+}

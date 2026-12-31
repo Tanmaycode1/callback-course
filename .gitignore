@@ -9,3 +9,20 @@ __pycache__/
 node_modules/
 # the memory store and its key (case/memory-server.ts)
 case/.omega/
+
+# working files that the case/ and live/ test scripts create
+.omega/
+run-logs/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.pid
+*.out
+case/restart/g2/
+case/restart/g2m/
+case/approval/g3/
+live/backup_model/*.result.json
+live/backup_model/*.trace.json
+live/backup_model/*.stderr.txt
+live/sandbox_demo/catch.log
+live/sandbox_demo/outside/planted_by_letter.txt

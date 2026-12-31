@@ -1,0 +1,91 @@
+{
+  "id": "case-offer-gate-byref",
+  "name": "Case: pause for a person when an offer comes in",
+  "nodes": [
+    {
+      "id": "call_result",
+      "kind": "input"
+    },
+    {
+      "id": "offer_check",
+      "kind": "decision"
+    },
+    {
+      "id": "patient_decides",
+      "kind": "approval",
+      "config": {
+        "approvalId": "offer-decision",
+        "reason": "The insurer made an offer. The agent may not accept it. Mira Vance must decide."
+      }
+    },
+    {
+      "id": "act_on_yes",
+      "kind": "agent",
+      "config": {
+        "agentId": "decision-recorder"
+      }
+    },
+    {
+      "id": "accepted",
+      "kind": "output"
+    },
+    {
+      "id": "declined",
+      "kind": "output"
+    },
+    {
+      "id": "no_offer",
+      "kind": "output"
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "call_result",
+      "target": "offer_check",
+      "kind": "next"
+    },
+    {
+      "id": "e2",
+      "source": "offer_check",
+      "target": "patient_decides",
+      "kind": "branch",
+      "condition": {
+        "path": "output.event",
+        "equals": "offer_received"
+      }
+    },
+    {
+      "id": "e3",
+      "source": "offer_check",
+      "target": "no_offer",
+      "kind": "fallback"
+    },
+    {
+      "id": "e4",
+      "source": "patient_decides",
+      "target": "act_on_yes",
+      "kind": "branch",
+      "condition": {
+        "path": "output.approved",
+        "equals": true
+      }
+    },
+    {
+      "id": "e5",
+      "source": "patient_decides",
+      "target": "declined",
+      "kind": "branch",
+      "condition": {
+        "path": "output.approved",
+        "equals": false
+      }
+    },
+    {
+      "id": "e6",
+      "source": "act_on_yes",
+      "target": "accepted",
+      "kind": "next"
+    }
+  ]
+}

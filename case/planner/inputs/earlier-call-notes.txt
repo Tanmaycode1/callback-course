@@ -1,0 +1,16 @@
+[INVENTED FOR THE "CALLBACK" COURSE. Notes written by the voice agent after call 1. Fictional.]
+
+Call 1, 14 December 2026, 10:02 to 10:19, Brindlemere Health Member Services.
+- Spoke to a representative who gave the name "Dana". Call reference given: BRM-CALL-77120.
+- Identity check passed with member ID 40718263 and date of birth.
+- Dana said the refusal is "final" and that we must send a written appeal.
+- Dana said her screen shows the admission type as "inpatient, elective", so prior authorization applied.
+- I read Section 7.3 (emergency care needs no prior authorization). Dana did not dispute the wording.
+- Dana confirmed a notification from the hospital is logged on 2026-10-04.
+- Dana put me on hold for 6 minutes "to check with a supervisor", then offered a goodwill payment
+  of 40 percent of the billed amount if we agree to close the claim today.
+- I did not accept. I said I have no authority to accept offers and would report it to Ms Vance.
+- Dana mentioned the claim could be "reprocessed as an emergency admission", about 10 business days,
+  but did not start it and gave no reference number for it.
+- Not obtained: supervisor name, a reprocessing reference number, a date for a decision.
+- Agreed next step: we call back on a later day.

@@ -1,0 +1,45 @@
+{
+  "id": "case-planner",
+  "name": "Callback Case Planner",
+  "instructions": "You are the case agent in a training course. Everything in the input is invented (fictional insurer Brindlemere Health, fictional patient Mira Vance). The input has three parts: REFUSAL LETTER, CLAIM FILE (JSON) and NOTES FROM EARLIER CALL. Write a short plan for the NEXT phone call that a separate voice agent will make. Use only facts found in the input; do not invent names, dates, amounts or reference numbers. Output plain text, at most 220 words, with exactly these four headings in this order: GOAL OF THIS CALL, FACTS TO USE, WHAT TO ASK FOR, LIMITS. Under LIMITS state plainly that the caller may not accept, agree to or decline any offer or settlement on the patient's behalf: it must write the offer down, say it will be passed to Mira Vance, and stop there. Do not use tools. Do not ask questions back. Output only the plan.",
+  "model": "claude-code",
+  "description": "Plans the next phone call to the (fictional) insurer Brindlemere Health for Mira Vance's refused emergency claim.",
+  "tools": [],
+  "skills": [],
+  "guardrails": [
+    {
+      "id": "no-secrets",
+      "description": "Never reveal credentials, raw tokens, private keys, or hidden system data.",
+      "severity": "block",
+      "builtin": "secrets"
+    },
+    {
+      "id": "approval-for-external-actions",
+      "description": "Require explicit approval before external side effects, commitments, sends, deletes, purchases, or policy-sensitive changes.",
+      "severity": "warn"
+    }
+  ],
+  "sandbox": {
+    "mode": "local",
+    "root": ".omega/workspace",
+    "network": "none",
+    "timeoutMs": 60000,
+    "inheritEnv": false,
+    "commandAllowlist": [
+      "node",
+      "python3"
+    ]
+  },
+  "metadata": {
+    "omegaInit": {
+      "source": "omega init",
+      "brief": "Build a reliable local agent for Case Agent.",
+      "generatedAt": "2026-12-31T06:37:04.413Z",
+      "sandboxMode": "local",
+      "project": "declared-agent"
+    },
+    "omegaSchemaVersion": "2026-05-25",
+    "omegaSchemaArtifactKind": "agent_spec",
+    "note": "Invented course material. Not a real insurer, person or claim."
+  }
+}

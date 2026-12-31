@@ -1,0 +1,32 @@
+[INVENTED FOR THE "CALLBACK" COURSE. Brindlemere Health, Mira Vance, Larkfield General Hospital
+and every number below are fictional. This is not a real letter, insurer, person or claim.]
+
+BRINDLEMERE HEALTH
+Claims Review Unit, PO Box 0000, Nowhere Falls
+
+Date: 12 November 2026
+
+To: Mira Vance
+Member ID: 40718263
+Policy: BH-PPO-5520917 (Harbor Plus PPO)
+Claim number: CLM-2026-118734
+
+Subject: Notice of claim refusal
+
+Dear Ms Vance,
+
+We have reviewed the claim submitted by Larkfield General Hospital for your admission from
+3 October 2026 to 5 October 2026 (appendectomy with a two-night stay), billed at USD 18,450.00.
+
+We are unable to pay this claim. Reason code PA-01: no prior authorization was obtained before
+the hospital admission. Our records show the admission type as "inpatient, elective". Under your
+plan, elective inpatient admissions need prior authorization.
+
+You are responsible for the billed amount of USD 18,450.00.
+
+Your right to appeal: you may appeal this decision within 180 days of the date of this letter.
+You may also call Member Services and quote the claim number above.
+
+Yours sincerely,
+Claims Review Unit
+Brindlemere Health

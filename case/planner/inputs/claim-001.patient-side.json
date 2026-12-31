@@ -1,0 +1,36 @@
+{
+  "claim_id": "claim-001",
+  "note": "Invented for the course. Not a real person, hospital, policy or claim.",
+  "patient": {
+    "name": "Mira Vance",
+    "date_of_birth": "1988-07-14",
+    "member_id": "40718263",
+    "policy_number": "BH-PPO-5520917",
+    "plan_name": "Harbor Plus PPO"
+  },
+  "claim": {
+    "claim_number": "CLM-2026-118734",
+    "hospital": "Larkfield General Hospital",
+    "treatment": "Emergency appendectomy with a two-night stay",
+    "admitted_on": "2026-10-03",
+    "discharged_on": "2026-10-05",
+    "amount_billed": "18450.00",
+    "currency": "USD",
+    "refusal_letter_date": "2026-11-12",
+    "refusal_reason": "No prior authorization was obtained before the hospital admission."
+  },
+  "policy_clause": {
+    "section": "Section 7.3, Emergency Care",
+    "text": "Prior authorization is not required for emergency care. The member or the hospital must notify the plan within 48 hours of an emergency admission.",
+    "why_it_supports_the_patient": "The admission was an emergency through the emergency room, so prior authorization was not required. The hospital notified the plan on 2026-10-04, which is within 48 hours of admission."
+  },
+  "supporting_facts": [
+    "Mira Vance arrived at the Larkfield General Hospital emergency room on 2026-10-03 with acute appendicitis.",
+    "Surgery was done the same day, 2026-10-03.",
+    "The hospital notified the plan of the admission on 2026-10-04.",
+    "The refusal letter is dated 2026-11-12 and cites no prior authorization.",
+    "The patient has 180 days from the refusal letter date to appeal."
+  ],
+  "call_basis": "Mira Vance asked this AI assistant to call the insurer about this claim.",
+  "what_the_patient_wants": "The refusal reversed and the claim paid in full under the plan's normal emergency benefits, or a clear next step with a date and a reference number."
+}

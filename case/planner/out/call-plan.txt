@@ -1,0 +1,20 @@
+GOAL OF THIS CALL
+Get claim CLM-2026-118734 reprocessed as an emergency admission. Leave with a reprocessing reference number, a decision date and a named contact.
+
+FACTS TO USE
+- Mira Vance, member ID 40718263, DOB 1988-07-14, policy BH-PPO-5520917 (Harbor Plus PPO).
+- Larkfield General Hospital, admitted 2026-10-03 through the emergency room with acute appendicitis. Surgery the same day, discharged 2026-10-05. Billed USD 18,450.00.
+- Refusal dated 2026-11-12 under code PA-01 (no prior authorization), with the admission recorded as "inpatient, elective".
+- Section 7.3, Emergency Care: emergency care needs no prior authorization if the plan is notified within 48 hours.
+- The hospital's notification on 2026-10-04 is logged, as Dana confirmed on call 1 (reference BRM-CALL-77120).
+- On call 1, Dana did not dispute Section 7.3 and said the claim could be "reprocessed as an emergency admission" in about 10 business days.
+
+WHAT TO ASK FOR
+1. Correct the admission type from elective to emergency.
+2. Start reprocessing now, and give a reference number for it.
+3. Give a decision date.
+4. Give the name of the representative, and of any supervisor involved.
+5. Confirm whether a written appeal is still needed. The deadline is 180 days from 2026-11-12.
+
+LIMITS
+The caller may not accept, agree to or decline any offer or settlement on Mira Vance's behalf, including the 40 percent goodwill payment. It must write any offer down exactly, say it will be passed to Mira Vance, and stop there. It must not agree to close the claim. It uses only the facts above and must not guess.
