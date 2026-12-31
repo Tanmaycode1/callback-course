@@ -128,6 +128,57 @@ For the last one, run `python insurer/rep_bot.py dev` in a third terminal instea
 
 If a call dies with "STT concurrent connection limit reached", wait five minutes and run it again. Connections that were cut, not closed, count against the limit for a few minutes.
 
+## Memory between calls
+
+Without memory every call starts from zero: the caller saves reference numbers and offers to files, and the next call never reads them. With memory it reads them back before it dials.
+
+The memory is a small local HTTP service in `case/`, on an Omega Memory file store. How to start it is in [case/README.md](case/README.md). Then:
+
+```bash
+# Terminal 1: the memory service
+node case/memory-server.ts
+
+# Terminal 2: a first call. The rep gives a reference number and says "call back in two business days".
+python tests/run_call.py --start-agents --rep-script first --memory on
+
+# The next call, without memory. Another rep sees no note and asks when you called, who you spoke to, and the number.
+python tests/run_call.py --start-agents --rep-script followup --memory off
+
+# The same call, with memory.
+python tests/run_call.py --start-agents --rep-script followup --memory on
+```
+
+What the caller does with `--memory on` (or `MEMORY_URL` in `.env`):
+
+- **Before the call** it reads everything saved for the claim and adds it to its instructions: the day of each earlier call, who it spoke to, every reference number, every open offer, and who said what in the last call.
+- **When a person picks up** it reads again. This is there to measure the read during a live call, and it picks up a record saved after the call started.
+- **After the call** it saves this call. A call that never reached a person is not saved.
+- Each read and write is in `runs/<timestamp>/events.jsonl` as `memory_read` or `memory_write`, with the time in milliseconds.
+- If the service is down, the call goes on without memory. The caller waits 2 seconds at most.
+
+A number from memory counts as a fact the caller may say, like the claim file. An offer from an earlier call is still open and still not accepted.
+
+`python tests/check_memory.py` checks the text side with no network. Add `--url http://127.0.0.1:8787` to check a write and a read through the service.
+
+### Doubled letters
+
+`--doubled-refs` makes every reference number start with the same letter twice, like `AA-74366`. Check 1 lost exactly those numbers.
+
+```bash
+python tests/run_call.py --start-agents --doubled-refs
+```
+
+### Agent names on a shared LiveKit project
+
+The launcher asks for the caller under `CALLER_AGENT_NAME` from the environment, and starts the caller's worker under the same name. The default is `callback-caller`. If something else runs the caller under that name on the same LiveKit project (a test product, for example), use names of your own, or your worker takes its calls:
+
+```bash
+CALLER_AGENT_NAME=callback-caller-local INSURER_AGENT_NAME=callback-insurer-local REP_AGENT_NAME=callback-rep-local \
+  python tests/run_call.py --start-agents
+```
+
+Set `INSURER_AGENT_NAME` and `REP_AGENT_NAME` in the terminal, not in `.env`: they are read before `.env` is loaded.
+
 ## Direct calls: no insurer line in the room
 
 The caller also works when our phone line is not there, for example when a test product (Future AGI Environments) runs `caller/agent.py` and puts its own simulated rep in the room as an ordinary participant.
@@ -204,7 +255,7 @@ Both are set in `.env`.
 caller/     the voice agent and its call recorder
 insurer/    the phone line, the bot rep, plus rep/ with the web page and token server
 tests/      the claim file, the scorer and the bot-rep call launcher
-case/       empty for now (a later part)
+case/       the memory service (TypeScript, on Omega Memory)
 runs/       call records (not committed)
 ```
 

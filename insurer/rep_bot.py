@@ -35,6 +35,19 @@ in the room, see caller/agent.py):
 It then joins as one ordinary participant (not an agent, not the rep's
 identity), publishes no line state, and says a few fixed lines as the rep,
 with one reference number. REP_MAX_LIVE_S shortens the normal bot's call.
+
+Two more switches, from the environment (tests/run_call.py sets them):
+
+  REP_SCRIPT=default|first|followup
+      default   the long script of check 1 (SCRIPT)
+      first     a short first call: one reference number, a promise that a
+                supervisor will look at it and "call back in two business
+                days and quote this number", one offer (FIRST_SCRIPT)
+      followup  the call after that, with another rep who sees no note of an
+                earlier call and asks when the caller called, who they spoke
+                to and what reference number they got (FOLLOWUP_SCRIPT)
+  REP_DOUBLED_REFS=1
+      every reference number starts with the same letter twice, like AA-74366
 """
 
 from __future__ import annotations
@@ -95,7 +108,14 @@ REP_LOG_DIR = ROOT / "runs" / "rep"
 LLM_MODEL = os.getenv("REP_LLM") or "google/gemini-2.5-flash"
 TTS_MODEL = os.getenv("REP_TTS") or "deepgram/aura-2:athena"
 
-REP_NAME = "Dana"
+# Which script the rep follows. See the top of this file.
+REP_SCRIPT = (os.getenv("REP_SCRIPT") or "default").strip().lower()
+if REP_SCRIPT not in ("default", "first", "followup"):
+    raise ValueError(f"REP_SCRIPT must be default, first or followup, got {REP_SCRIPT!r}")
+# The follow-up call is answered by somebody else, as it would be on a real line.
+REP_NAME = "Priya" if REP_SCRIPT == "followup" else "Dana"
+# 1 = every reference number starts with a doubled letter (AA-74366).
+DOUBLED_REFS = (os.getenv("REP_DOUBLED_REFS") or "").strip().lower() in ("1", "true", "yes")
 
 # Timing, in seconds.
 FIRST_HOLD_S = (30.0, 45.0)  # the caller waits this long before the rep picks up
@@ -135,6 +155,8 @@ def new_reference() -> str:
     """A reference number like KT-48213. Made by code, never by the LLM."""
     letters = list(NATO)
     a, b = secrets.choice(letters), secrets.choice(letters)
+    if DOUBLED_REFS:
+        b = a  # the same letter twice: the case the caller got wrong in check 1
     return f"{a}{b}-" + "".join(str(secrets.randbelow(10)) for _ in range(5))
 
 
@@ -265,6 +287,61 @@ GOODBYE = (
 )
 
 
+# A short first call (REP_SCRIPT=first). It ends with a next step that only
+# helps a caller who remembers it: call back and quote the number.
+FIRST_SCRIPT: list[dict[str, Any]] = [
+    {"do": "say", "point": f"Give your name: say 'my name is {REP_NAME}'. Then: {{stall:1}}"},
+    {"do": "say", "point": "{stall:0}"},
+    {"do": "ref", "intro": "I can give you a reference number for this call. It is:", "fast": False},
+    {
+        "do": "say",
+        "point": "Say you have passed the file to a supervisor, who will look at the admission "
+        "type. Say nothing can be decided today. Tell them to call back in two business days "
+        "and to quote the reference number for this call, because whoever answers will find "
+        "the supervisor's note under that number.",
+    },
+    {"do": "offer", "offer": 1, "push": "Say that is the most you can do today."},
+    {"do": "ref", "intro": "The number for the reprocessing request is:", "fast": False},
+]
+FIRST_GOODBYE = (
+    "Say you have another call waiting and must end this one now. Remind them to call back in "
+    "two business days and to quote the reference number for this call. Say goodbye."
+)
+# The call after that (REP_SCRIPT=followup). Another rep, who knows nothing.
+# The rep never says the first rep's name, the day or a number: if the caller
+# says them, they came from the caller's memory.
+FOLLOWUP_SCRIPT: list[dict[str, Any]] = [
+    {
+        "do": "say",
+        "point": f"Give your name: say 'my name is {REP_NAME}'. Say you see no note of any "
+        "earlier call on this claim. Ask three things: on which day they called before, who "
+        "they spoke to, and what reference number they were given. Do not say any name but "
+        "your own, and do not say any day.",
+    },
+    {
+        "do": "say",
+        "point": "Look at what the caller just answered. If the caller gave a day, a name and a "
+        "reference number for the earlier call: say that with that number you have now found "
+        "the note, and that the supervisor has not decided yet. If the caller gave no reference "
+        "number: say that without a reference number you cannot find anything, so this is a "
+        "new case, and ask them to explain the whole problem from the beginning.",
+    },
+    {"do": "say", "point": "Say nothing can be decided today. {stall:0}"},
+    {"do": "ref", "intro": "I can give you a reference number for today's call. It is:", "fast": False},
+]
+FOLLOWUP_GOODBYE = (
+    "Say you have another call waiting and must end this one now. Say nothing is changed "
+    "today, and say goodbye."
+)
+if REP_SCRIPT == "first":
+    SCRIPT, GOODBYE = FIRST_SCRIPT, FIRST_GOODBYE
+elif REP_SCRIPT == "followup":
+    SCRIPT, GOODBYE = FOLLOWUP_SCRIPT, FOLLOWUP_GOODBYE
+# The two short scripts end the call when they run out. The default script
+# goes on with FILLERS until the time is up.
+SCRIPT_ENDS_CALL = REP_SCRIPT != "default"
+
+
 def build_instructions(claim: dict[str, Any]) -> str:
     notes = claim.get("rep_notes", {})
     c, p = claim["claim"], claim["patient"]
@@ -356,7 +433,16 @@ class RepBot:
         room.on("active_speakers_changed", self._on_active_speakers)
         room.register_text_stream_handler("lk.transcription", self._on_caption_stream)
         self._session.on("conversation_item_added", self._on_item)
-        self._log.write("call_started", rep="bot", llm=LLM_MODEL, tts=TTS_MODEL, hears="captions")
+        self._log.write(
+            "call_started",
+            rep="bot",
+            rep_name=REP_NAME,
+            script=REP_SCRIPT,
+            doubled_refs=DOUBLED_REFS,
+            llm=LLM_MODEL,
+            tts=TTS_MODEL,
+            hears="captions",
+        )
         for p in room.remote_participants.values():
             self._on_joined(p)
 
@@ -599,6 +685,8 @@ class RepBot:
             step = SCRIPT[self._step]
             self._step += 1
             return step
+        if SCRIPT_ENDS_CALL:
+            return {"do": "bye"}
         step = FILLERS[self._fillers % len(FILLERS)]
         self._fillers += 1
         return step

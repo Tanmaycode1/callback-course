@@ -51,7 +51,7 @@ def make_token(room: str) -> str:
             api.RoomConfiguration(
                 agents=[
                     api.RoomAgentDispatch(agent_name=protocol.INSURER_AGENT_NAME),
-                    api.RoomAgentDispatch(agent_name=protocol.CALLER_AGENT_NAME),
+                    api.RoomAgentDispatch(agent_name=protocol.caller_agent_name()),
                 ]
             )
         )

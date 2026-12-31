@@ -1,0 +1,15 @@
+{
+  "name": "callback-case",
+  "private": true,
+  "type": "module",
+  "description": "The caller's memory between calls: a local HTTP service on an Omega Memory file store.",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "memory": "node memory-server.ts"
+  },
+  "dependencies": {
+    "@future-agi/omega": "1.17.2"
+  }
+}

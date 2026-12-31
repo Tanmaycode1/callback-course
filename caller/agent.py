@@ -16,6 +16,10 @@ Rules that are enforced in this file, not only in the prompt:
      caller/metrics.py flags any number the agent says that is in neither
      the file nor the call, and any claim that it is "authorized". These
      checks report; they do not block.
+  6. With a memory (MEMORY_URL, see caller/memory.py) it reads its record of
+     earlier calls about the claim before the call and saves this call when
+     it ends: who said what, every reference number and every open offer.
+     Those records count as facts too. Without MEMORY_URL nothing changes.
 
 Two kinds of call, picked automatically (CallerAgent.start_routing):
 
@@ -80,6 +84,7 @@ from livekit.agents import (  # noqa: E402
 from livekit.agents.beta.workflows.utils import DtmfEvent, dtmf_event_to_code  # noqa: E402
 
 from caller.checks import heard_reference, spaced  # noqa: E402
+from caller.memory import CallMemory, memory_section, memory_url, rep_names  # noqa: E402
 from caller.metrics import CallRecorder, normalize_reference, spoken_to_reference  # noqa: E402
 from insurer.brand import INSURER_NAME  # noqa: E402
 from insurer.protocol import (  # noqa: E402
@@ -215,8 +220,10 @@ def disclosure_text(claim: dict[str, Any]) -> str:
     )
 
 
-def build_instructions(claim: dict[str, Any], *, direct: bool = False) -> str:
+def build_instructions(claim: dict[str, Any], *, direct: bool = False, memory: str = "") -> str:
+    """The caller's instructions. `memory` is the text from memory_section, or empty."""
     patient = claim["patient"]["name"]
+    earlier_calls = f"\n\n{memory}" if memory else ""
     if direct:
         menu_start = (
             "- A person may answer straight away. Or the call may start with a recorded menu.\n"
@@ -293,13 +300,26 @@ Your goal: {claim["what_the_patient_wants"]}
 - Never say yes to an offer, and never say "please go ahead", "that sounds good" or anything like it. Not even when the offer looks good.
 
 # Claim file
-{json.dumps(patient_facts(claim), indent=2)}
+{json.dumps(patient_facts(claim), indent=2)}{earlier_calls}
 """.strip()
 
 
 class CallerAgent(Agent):
-    def __init__(self, *, claim: dict[str, Any], recorder: CallRecorder, room: rtc.Room) -> None:
-        super().__init__(instructions=build_instructions(claim))
+    def __init__(
+        self,
+        *,
+        claim: dict[str, Any],
+        recorder: CallRecorder,
+        room: rtc.Room,
+        memory: CallMemory | None = None,
+        earlier_calls: list[dict[str, Any]] | None = None,
+    ) -> None:
+        # The record of earlier calls, read before the call started. Empty
+        # without a memory, and on the first call about a claim.
+        self._memory = memory
+        self._memory_text = self._memory_section(claim, earlier_calls or [])
+        recorder.allow_numbers(self._memory_text)
+        super().__init__(instructions=build_instructions(claim, memory=self._memory_text))
         self._claim = claim
         self._recorder = recorder
         self._room = room
@@ -366,6 +386,31 @@ class CallerAgent(Agent):
 
         if live:
             self._disclose()
+            if self._memory is not None and previous == STATE_HOLD:
+                # A person just picked up. Read the memory again, without
+                # waiting for it: this is the read time inside a live call.
+                self._start_task("memory", self._reread_memory())
+
+    @staticmethod
+    def _memory_section(claim: dict[str, Any], calls: list[dict[str, Any]]) -> str:
+        return memory_section(
+            calls, patient=claim["patient"]["name"], insurer=INSURER_NAME, now=time.time()
+        )
+
+    async def _reread_memory(self) -> None:
+        """Read the memory during the call. Use it if it has changed since the call started."""
+        assert self._memory is not None
+        calls = await self._memory.read("pickup")
+        if calls is None:
+            return
+        text = self._memory_section(self._claim, calls)
+        if text != self._memory_text:
+            self._memory_text = text
+            self._recorder.allow_numbers(text)
+            self._recorder.event("memory_changed_during_call", calls=len(calls))
+            await self.update_instructions(
+                build_instructions(self._claim, direct=self._mode == MODE_DIRECT, memory=text)
+            )
 
     def _disclose(self) -> None:
         """Say the fixed AI disclosure, once. Code says it, not the model."""
@@ -445,7 +490,10 @@ class CallerAgent(Agent):
             # The insurer line came late. Start over as a line call: the rep
             # has not picked up yet, so the disclosure is still to be said.
             self._disclosed = False
-            self._start_task("instructions", self.update_instructions(build_instructions(self._claim)))
+            self._start_task(
+                "instructions",
+                self.update_instructions(build_instructions(self._claim, memory=self._memory_text)),
+            )
         self.on_line_state(self._insurer_state())
 
     def _enter_direct_mode(self) -> None:
@@ -456,7 +504,10 @@ class CallerAgent(Agent):
         self._recorder.set_line_state(STATE_LIVE)
         self.session.output.set_audio_enabled(True)
         self._start_task(
-            "instructions", self.update_instructions(build_instructions(self._claim, direct=True))
+            "instructions",
+            self.update_instructions(
+                build_instructions(self._claim, direct=True, memory=self._memory_text)
+            ),
         )
         self._retarget()
 
@@ -743,7 +794,15 @@ class CallerAgent(Agent):
             "replies_after_readback": 0,
             "rejections": rejections,
         }
-        self._recorder.reference("noted", number, said_by, rejections=rejections)
+        self._recorder.reference(
+            "noted",
+            number,
+            said_by,
+            rejections=rejections,
+            # What the other side said just before. Kept with the number in
+            # the memory, so a later call knows what the number was for.
+            heard=" ".join(self._heard_recent[-2:])[-400:],
+        )
 
         parts = ["Noted, not saved yet."]
         # Compare with the words that were heard. This catches a character that
@@ -856,6 +915,7 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
 
     claim = load_claim()
+    url = memory_url()
     recorder = CallRecorder(
         room=ctx.room.name,
         claim=claim,
@@ -865,6 +925,7 @@ async def entrypoint(ctx: JobContext) -> None:
             "tts": TTS_MODEL,
             "hold_gate": HOLD_GATE,
             "keypress_transport": keypress_transport(),
+            "memory": "on" if url else "off",
         },
     )
     logger.info("recording this call to %s", recorder.dir or "nowhere (no folder could be written)")
@@ -881,7 +942,13 @@ async def entrypoint(ctx: JobContext) -> None:
         # Key presses are sent by the press_keys tool instead.
         ivr_detection=False,
     )
-    agent = CallerAgent(claim=claim, recorder=recorder, room=ctx.room)
+    # The memory between calls. Read before the call, so the first thing the
+    # caller says to a person can already build on the earlier calls.
+    memory = CallMemory(url, str(claim.get("claim_id") or "case"), recorder) if url else None
+    earlier_calls = (await memory.read("call_start")) if memory else None
+    agent = CallerAgent(
+        claim=claim, recorder=recorder, room=ctx.room, memory=memory, earlier_calls=earlier_calls
+    )
     recorder.attach(session)
     session.on("conversation_item_added", agent.on_item)
     session.on("user_state_changed", agent.on_user_state)
@@ -889,6 +956,15 @@ async def entrypoint(ctx: JobContext) -> None:
     async def _on_shutdown() -> None:
         agent.stop_routing()
         recorder.close()
+        if memory is not None:
+            record = recorder.call_record()
+            # A call that never reached a person is not an earlier call to build on.
+            if any(t["who"] == "other" and t["line_state"] == STATE_LIVE for t in record["turns"]):
+                record["insurer"] = INSURER_NAME
+                record["rep_names"] = rep_names(record["references"], record["turns"])
+                await memory.write(record)
+            else:
+                recorder.event("memory_write_skipped", why="the call never reached a person")
 
     ctx.add_shutdown_callback(_on_shutdown)
 

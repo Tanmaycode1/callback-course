@@ -139,6 +139,10 @@ class CallRecorder:
         self._speech_audible = False
         self._session: AgentSession | None = None
         self._transcript: list[dict[str, Any]] = []
+        # For the memory between calls (call_record): the last state of each
+        # reference number by its normalized form, and every offer.
+        self._references: dict[str, dict[str, Any]] = {}
+        self._offers: list[str] = []
         self._counts = {"saved_references": 0, "offers": 0, "unsupported_numbers": 0, "authority_claims": 0}
         # Without an explicit `authorization` field in the claim file, the
         # caller may not say it is authorized (see caller/checks.py).
@@ -205,6 +209,15 @@ class CallRecorder:
             self._counts["saved_references"] += 1
         if status in ("noted", "saved"):
             self._allowed_numbers.update(digit_runs(number))
+            known = self._references.setdefault(normalize_reference(number), {"heard": ""})
+            known.update(
+                number=number,
+                said_by=said_by,
+                # A saved number stays saved if it is noted again later.
+                status="confirmed" if status == "saved" or known.get("status") == "confirmed" else "noted",
+            )
+            if data.get("heard"):
+                known["heard"] = data["heard"]
         self._append(
             "references.jsonl",
             {
@@ -218,7 +231,33 @@ class CallRecorder:
 
     def offer(self, offer: str) -> None:
         self._counts["offers"] += 1
+        self._offers.append(offer)
         self._append("offers.jsonl", {"offer": offer, "accepted": False})
+
+    def allow_numbers(self, text: str) -> None:
+        """Numbers in `text` are facts the agent may say (used for its memory of earlier calls)."""
+        self._allowed_numbers.update(digit_runs(text))
+
+    def call_record(self) -> dict[str, Any]:
+        """This call as the memory service takes it: who said what, numbers, offers."""
+        return {
+            "call_id": self._call["room"],
+            "room": self._call["room"],
+            "started_at": self.started_at,
+            "ended_at": time.time(),
+            "mode": self.mode,
+            "references": list(self._references.values()),
+            "offers": [{"offer": o} for o in self._offers],
+            "turns": [
+                {
+                    "who": "agent" if m["role"] == "assistant" else "other",
+                    "text": m["text"],
+                    "line_state": m["line_state"],
+                }
+                for m in self._transcript
+                if m["role"] in ("assistant", "user") and m["text"].strip()
+            ],
+        }
 
     # -- session events ---------------------------------------------------------
 

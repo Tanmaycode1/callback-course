@@ -8,6 +8,16 @@ the bot rep in it, records the room's audio, and returns when the call ends.
     python tests/run_call.py --start-agents --hold-gate off
     python tests/run_call.py --start-agents --max-live-seconds 45   # a short smoke call
     python tests/run_call.py --direct                  # no insurer line: tests the caller's direct mode
+    python tests/run_call.py --start-agents --rep-script first --memory on      # a first call, saved to memory
+    python tests/run_call.py --start-agents --rep-script followup --memory off  # the next call, from zero
+    python tests/run_call.py --start-agents --rep-script followup --memory on   # the next call, with memory
+    python tests/run_call.py --start-agents --doubled-refs   # every reference number like AA-74366
+
+--memory on needs the memory service: node case/memory-server.ts (see case/README.md).
+
+The caller is asked for by name: CALLER_AGENT_NAME from the environment, else
+"callback-caller". Set it (and INSURER_AGENT_NAME, REP_AGENT_NAME) to names of
+your own when something else runs these agents on the same LiveKit project.
 
 --direct starts only the caller agent, makes a room, asks the caller into it
 by name, and puts one ordinary participant in it that talks as the rep for
@@ -29,6 +39,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 import wave
 from pathlib import Path
 
@@ -135,6 +146,9 @@ def start_agents(
     *,
     max_live_seconds: float | None = None,
     direct: bool = False,
+    memory_url: str | None = None,
+    rep_script: str | None = None,
+    doubled_refs: bool = False,
 ) -> list[subprocess.Popen]:
     """Start the agents, as `python <script> dev`. Logs go to runs/logs/.
 
@@ -146,10 +160,15 @@ def start_agents(
         env["HOLD_GATE"] = hold_gate
     if max_live_seconds:
         env["REP_MAX_LIVE_S"] = str(max_live_seconds)
-    # Every call asks for the caller by name.
-    env["CALLER_AGENT_NAME"] = protocol.CALLER_AGENT_NAME
+    # Every call asks for the caller by name: the same name run_call dispatches to.
+    env["CALLER_AGENT_NAME"] = protocol.caller_agent_name()
     env.pop("LIVEKIT_AGENT_NAME", None)
     env.pop("CALLER_AUTO_DISPATCH", None)
+    # Memory between calls: on only when asked for, whatever .env says.
+    env["CALLER_MEMORY"] = "on" if memory_url else "off"
+    env["MEMORY_URL"] = memory_url or ""
+    env["REP_SCRIPT"] = rep_script or "default"
+    env["REP_DOUBLED_REFS"] = "1" if doubled_refs else ""
     scripts = {"caller": AGENT_SCRIPTS["caller"]} if direct else AGENT_SCRIPTS
     procs = []
     for name, script in scripts.items():
@@ -276,7 +295,7 @@ async def run_call(max_minutes: float, record: bool, direct_seconds: float | Non
             from insurer.rep_bot import DIRECT_IDENTITY
 
             await lk.agent_dispatch.create_dispatch(
-                api.CreateAgentDispatchRequest(agent_name=protocol.CALLER_AGENT_NAME, room=room_name)
+                api.CreateAgentDispatchRequest(agent_name=protocol.caller_agent_name(), room=room_name)
             )
 
             direct_rep = start_direct_rep(room_name, direct_seconds or 90.0)
@@ -287,7 +306,7 @@ async def run_call(max_minutes: float, record: bool, direct_seconds: float | Non
             # The same two agents the rep page starts, plus the bot in the rep's seat.
             for agent_name in (
                 protocol.INSURER_AGENT_NAME,
-                protocol.CALLER_AGENT_NAME,
+                protocol.caller_agent_name(),
                 protocol.REP_AGENT_NAME,
             ):
                 await lk.agent_dispatch.create_dispatch(
@@ -389,6 +408,30 @@ def main() -> int:
     parser.add_argument(
         "--direct-seconds", type=float, default=90.0, help="how long the participant talks with --direct"
     )
+    parser.add_argument(
+        "--memory",
+        choices=["on", "off"],
+        default="off",
+        help="on: the caller reads its memory of earlier calls before the call and saves this "
+        "call after it. Needs the memory service (node case/memory-server.ts). Only with --start-agents",
+    )
+    parser.add_argument(
+        "--memory-url", default="http://127.0.0.1:8787", help="where the memory service is, with --memory on"
+    )
+    parser.add_argument(
+        "--rep-script",
+        choices=["default", "first", "followup"],
+        default="default",
+        help="what the bot rep does: the long check 1 script, a short first call that ends with "
+        "'call back and quote this number', or the follow-up call with a rep who sees no note. "
+        "Only with --start-agents",
+    )
+    parser.add_argument(
+        "--doubled-refs",
+        action="store_true",
+        help="every reference number starts with the same letter twice, like AA-74366. "
+        "Only with --start-agents",
+    )
     parser.add_argument("--max-minutes", type=float, default=14.0, help="stop the call after this long")
     parser.add_argument("--no-record", action="store_true", help="do not save call.wav")
     args = parser.parse_args()
@@ -396,6 +439,27 @@ def main() -> int:
         args.start_agents = True  # the caller must run with automatic dispatch
     if (args.hold_gate or args.pong_timeout or args.max_live_seconds) and not args.start_agents:
         parser.error("--hold-gate, --pong-timeout and --max-live-seconds only work with --start-agents")
+    if (args.memory == "on" or args.rep_script != "default" or args.doubled_refs) and not args.start_agents:
+        parser.error("--memory, --rep-script and --doubled-refs only work with --start-agents")
+    if args.direct and (args.rep_script != "default" or args.doubled_refs):
+        parser.error("--rep-script and --doubled-refs do not work with --direct")
+    memory_url = args.memory_url.rstrip("/") if args.memory == "on" else None
+    if memory_url:
+        try:
+            with urllib.request.urlopen(f"{memory_url}/health", timeout=3) as response:
+                health = json.loads(response.read())
+            print(f"Memory: on, {memory_url}, store {health.get('store')}", flush=True)
+        except Exception as e:
+            print(f"The memory service does not answer at {memory_url}: {e}")
+            print("Start it first: node case/memory-server.ts")
+            return 2
+    else:
+        print("Memory: off", flush=True)
+    print(
+        f"Agent names: {protocol.INSURER_AGENT_NAME}, {protocol.caller_agent_name()}, "
+        f"{protocol.REP_AGENT_NAME}",
+        flush=True,
+    )
 
     procs = (
         start_agents(
@@ -403,6 +467,9 @@ def main() -> int:
             args.pong_timeout,
             max_live_seconds=args.max_live_seconds,
             direct=args.direct,
+            memory_url=memory_url,
+            rep_script=args.rep_script,
+            doubled_refs=args.doubled_refs,
         )
         if args.start_agents
         else []

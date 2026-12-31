@@ -10,9 +10,22 @@ import os
 
 # Agent names used for dispatch (the token server asks LiveKit to start the first two).
 CALLER_AGENT_NAME = "callback-caller"
-INSURER_AGENT_NAME = "callback-insurer"
+# The next two can be renamed with an environment value of the same name, so a
+# local test run does not share workers with anything else on the LiveKit project.
+INSURER_AGENT_NAME = (os.getenv("INSURER_AGENT_NAME") or "").strip() or "callback-insurer"
 # The bot that plays the rep when no person is free (insurer/rep_bot.py).
-REP_AGENT_NAME = "callback-rep"
+REP_AGENT_NAME = (os.getenv("REP_AGENT_NAME") or "").strip() or "callback-rep"
+
+
+def caller_agent_name() -> str:
+    """The name to ask LiveKit for when a room needs the caller.
+
+    CALLER_AGENT_NAME from the environment, else "callback-caller". Set it to a
+    name of your own (for example callback-caller-local) when something else,
+    such as a test product, runs the caller under the default name on the same
+    LiveKit project. A worker under the default name would take its calls.
+    """
+    return (os.getenv("CALLER_AGENT_NAME") or "").strip() or CALLER_AGENT_NAME
 
 # Fixed participant identities in the room.
 CALLER_IDENTITY = "caller-agent"

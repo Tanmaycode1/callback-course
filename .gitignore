@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 .DS_Store
 node_modules/
+# the memory store and its key (case/memory-server.ts)
+case/.omega/
