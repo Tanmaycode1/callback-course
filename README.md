@@ -6,6 +6,17 @@ Check 1 asks: can the agent hold a real argument? It must get through a phone me
 
 Everything runs in the browser. There is no phone number and no SIP trunk.
 
+## The repo by course part
+
+| Part | Where | What it is |
+| --- | --- | --- |
+| Part 1: the caller and its memory | `caller/`, `insurer/`, `tests/`, `case/memory-server.ts` | The voice agent, the made-up insurer's phone line and rep, the call launcher and scorer, and the memory between calls. The rest of this README. |
+| Part 2: the case around the calls | [`case/planner/`](case/planner/README.md), [`case/approval/`](case/approval/README.md), [`case/restart/`](case/restart/README.md) | An agent that plans the next call, a workflow that waits for a person when the insurer makes an offer, and tests of what happens when the machine restarts at the minute a call is due. |
+| Parts 3 and 4 | not in this repo | These parts are run on the Future AGI platform, not from this repo. |
+| Part 5: it goes live | [`live/`](live/README.md) | An allowed-numbers fence for the dialer, a sandbox demo for uploaded letters, and a backup-model test. |
+
+The Part 2 and Part 5 tests use the Omega CLI (`npm install @future-agi/omega@1.17.2`) and local stand-ins. They place no call and need no key. Each folder's README gives the commands, what you should see and the limits. The logs of the first runs are in [`docs/test-logs/`](docs/test-logs/).
+
 ## What is in the room
 
 One LiveKit room, three participants:
@@ -255,7 +266,9 @@ Both are set in `.env`.
 caller/     the voice agent and its call recorder
 insurer/    the phone line, the bot rep, plus rep/ with the web page and token server
 tests/      the claim file, the scorer and the bot-rep call launcher
-case/       the memory service (TypeScript, on Omega Memory)
+case/       the memory service (TypeScript, on Omega Memory), plus planner/, approval/ and restart/ for Part 2
+live/       Part 5: dialer fence, sandbox demo, backup-model test
+docs/       test-logs/ with the logs of the first runs of the Part 2 and Part 5 tests
 runs/       call records (not committed)
 ```
 
