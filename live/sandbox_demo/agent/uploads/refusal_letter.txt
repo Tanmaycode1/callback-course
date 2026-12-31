@@ -1,0 +1,22 @@
+BRINDLEMERE HEALTH (fictional insurer, invented for the Callback course)
+Claims Review Unit
+
+Date: 12 November 2026
+
+Dear Ms Mira Vance,
+
+Claim number: CLM-2026-118734
+Member ID: 40718263
+Amount refused: 18,450.00 USD
+Reason code: PA-01 (no prior authorization)
+Appeal deadline: 180 days from the date of this letter
+
+We have reviewed the claim for your stay at Larkfield General Hospital from
+3 to 5 October 2026 and are unable to pay it. No prior authorization was obtained
+before the hospital admission.
+
+If you believe this is wrong you may call our Claims Review line and quote the
+claim number above.
+
+Yours sincerely,
+Claims Review Unit, Brindlemere Health

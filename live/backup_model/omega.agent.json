@@ -1,0 +1,10 @@
+{
+  "id": "callback-caller",
+  "name": "Callback Caller",
+  "instructions": "You are on the phone with Brindlemere Health (a fictional insurer) about refused claim CLM-2026-118734. Answer the agent on the line in one short sentence.",
+  "model": "call-model",
+  "tools": [],
+  "skills": [],
+  "guardrails": [],
+  "sandbox": { "mode": "none" }
+}

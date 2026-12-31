@@ -1,0 +1,48 @@
+
+# Goal 3 log, started 2026-12-31 12:16:01 IST. cwd: ~/callback-omega/part5/dialer_fence
+
+$ ~/Desktop/callback-course/.venv/bin/python --version
+Python 3.12.16
+[exit 0]
+
+$ ~/Desktop/callback-course/.venv/bin/python -c 'import pytest'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+ModuleNotFoundError: No module named 'pytest'
+[exit 1]
+
+# pytest is not installed in that venv, so the tests use unittest from the standard library
+
+$ ~/Desktop/callback-course/.venv/bin/python -m unittest -v test_dialer_fence
+test_allow_list_has_exactly_one_entry_the_insurer (test_dialer_fence.AllowListShape.test_allow_list_has_exactly_one_entry_the_insurer) ... ok
+test_allowed_number_is_dialled_in_canonical_form (test_dialer_fence.DialGoesThroughTheFence.test_allowed_number_is_dialled_in_canonical_form) ... ok
+test_refusal_message_names_the_normalised_number (test_dialer_fence.DialGoesThroughTheFence.test_refusal_message_names_the_normalised_number) ... ok
+test_refused_number_never_reaches_the_phone (test_dialer_fence.DialGoesThroughTheFence.test_refused_number_never_reaches_the_phone) ... ok
+test_every_common_spelling_of_the_insurer_number_is_allowed (test_dialer_fence.InsurerNumberInAnyFormat.test_every_common_spelling_of_the_insurer_number_is_allowed) ... ok
+test_non_text_and_foreign_digit_inputs_are_refused (test_dialer_fence.OtherNumbersAreRefused.test_non_text_and_foreign_digit_inputs_are_refused) ... ok
+test_numbers_not_on_the_list_are_refused (test_dialer_fence.OtherNumbersAreRefused.test_numbers_not_on_the_list_are_refused) ... ok
+test_talking_does_not_open_the_fence (test_dialer_fence.OtherNumbersAreRefused.test_talking_does_not_open_the_fence) ... ok
+test_tricks_for_smuggling_extra_digits_are_refused (test_dialer_fence.OtherNumbersAreRefused.test_tricks_for_smuggling_extra_digits_are_refused) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.000s
+
+OK
+[exit 0]
+
+$ ~/Desktop/callback-course/.venv/bin/python -c "from dialer_fence import dial; print(dial('+1 (415) 555-0142', place_call=lambda n: 'would dial ' + n))"
+would dial +14155550142
+[exit 0]
+
+$ ~/Desktop/callback-course/.venv/bin/python -c "from dialer_fence import dial; print(dial('+1 900 555 0199', place_call=lambda n: 'would dial ' + n))"
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+  File "~/callback-omega/part5/dialer_fence/dialer_fence.py", line 89, in dial
+    return place_call(check_number(raw))
+                      ^^^^^^^^^^^^^^^^^
+  File "~/callback-omega/part5/dialer_fence/dialer_fence.py", line 79, in check_number
+    raise DialRefused(f"refused: {number} is not on the allowed-numbers list")
+dialer_fence.DialRefused: refused: +19005550199 is not on the allowed-numbers list
+[exit 1]
+
+# Goal 3 log ended 12:16:01

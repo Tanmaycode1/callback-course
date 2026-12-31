@@ -1,0 +1,311 @@
+
+# Goal 2 log, started 2026-12-31 12:15:01 IST. cwd: ~/callback-omega/part5/backup_model
+
+$ ~/callback-omega/node_modules/.bin/omega --version
+1.17.2
+[exit 0]
+
+# 0. What Omega documents: the flag text this demo relies on
+
+$ ~/callback-omega/node_modules/.bin/omega eval --help | grep -n -B1 -A2 'load-balance'
+15-        the provider up by the spec's model, so with --provider chat-completions|anthropic pass --provider-id equal to the spec's model (the ids otherwise
+16:        default to omega-gateway and omega-anthropic). Repeat --base-url to load-balance one model across multiple OpenAI-compatible endpoints;
+17-        OMEGA_MODEL_BASE_URLS accepts a comma-separated equivalent. --base-url and --model fall back to OMEGA_MODEL_BASE_URL and OMEGA_MODEL; --api-key-env
+18-        defaults to ANTHROPIC_API_KEY with --provider anthropic. A --provider kind it does not build exits 2, naming the closest kinds or, when none is close,
+[exit 0]
+
+$ ~/callback-omega/node_modules/.bin/omega run --spec omega.agent.json --input hi --provider chat-completions --base-url http://127.0.0.1:18801/v1
+omega run: unknown flag --provider.
+omega run: unknown flag --base-url.
+Nothing was run. `omega run --help` lists its options.
+[exit 2]
+
+$ ~/callback-omega/node_modules/.bin/omega chat --help | grep -n -A2 -E 'max-retries|allow-metered-failover|retry-window'
+80:  --max-retries <n>    Resends of a failed request (5xx, timeout, dropped connection; rate limit: up
+81-                       to 90 s). Default 3, or 6 through the gateway; 0 turns retries off.
+82:  --allow-metered-failover  Full-screen chat: at a subscription's limit, move to a metered API-key
+83-                       route without asking (charges apply). No effect in -p, --json or --classic.
+84:  --retry-window <seconds>  After the normal retry/failover budget, keep a trace-free turn pending
+85-                       through transient provider errors for this many seconds. Off by default;
+86-                       capped at 24 hours.
+[exit 0]
+
+$ ~/callback-omega/node_modules/.bin/omega auth status
+omega auth · store: ~/.omega/connect.json
+ToS acknowledged for subscription/OAuth paths: no
+
+  No model providers configured yet. Run `omega setup` or `omega login <vendor> --api-key`.
+  found, not used yet: ChatGPT (Codex)
+  not configured (40): anthropic, openai, google, groq, openrouter, xai, deepseek, mistral, qwen, moonshot, zai, nvidia, together, fireworks, cerebras, perplexity, ollama, lmstudio, huggingface, baseten, nebius, upstage, ai21, siliconflow, sarvam, deepinfra, sambanova, aimlapi, clova, featherless, telnyx, apertis, doubleword, github-copilot, opencode, poe, snowflake-cortex, azure, gitlab, digitalocean
+[exit 0]
+
+$ cat omega.agent.json
+{
+  "id": "callback-caller",
+  "name": "Callback Caller",
+  "instructions": "You are on the phone with Brindlemere Health (a fictional insurer) about refused claim CLM-2026-118734. Answer the agent on the line in one short sentence.",
+  "model": "call-model",
+  "tools": [],
+  "skills": [],
+  "guardrails": [],
+  "sandbox": { "mode": "none" }
+}
+[exit 0]
+
+$ cat call.eval.json
+{
+  "id": "one-phone-call",
+  "cases": [
+    {
+      "id": "call-with-six-turns",
+      "turns": [
+        { "input": "Turn 1. Brindlemere Health claims line, how can I help?" },
+        { "input": "Turn 2. Can I have the claim number?" },
+        { "input": "Turn 3. And the member ID?" },
+        { "input": "Turn 4. What is the reason code on the letter?" },
+        { "input": "Turn 5. Do you have a pre-authorisation reference?" },
+        { "input": "Turn 6. Anything else before I open the review?" }
+      ]
+    }
+  ]
+}
+[exit 0]
+
+# 1. NORMAL CALL: main and backup both up, pool of two endpoints
+
+$ ~/Desktop/callback-course/.venv/bin/python ../stubs/model_stub.py --port 18801 --name MAIN --delay-ms 500 > MAIN.out 2>&1 &
+MAIN stub pid 42599 is up on port 18801 (each answer takes 500 ms on purpose)
+
+$ ~/Desktop/callback-course/.venv/bin/python ../stubs/model_stub.py --port 18802 --name BACKUP --delay-ms 500 > BACKUP.out 2>&1 &
+BACKUP stub pid 42608 is up on port 18802 (each answer takes 500 ms on purpose)
+
+$ ~/callback-omega/node_modules/.bin/omega eval --spec omega.agent.json --suite call.eval.json --provider chat-completions --provider-id call-model --model stub-model --base-url http://127.0.0.1:18801/v1 --base-url http://127.0.0.1:18802/v1 --trace-out normal.trace.json --json > normal.result.json 2> normal.stderr.txt &
+[exit 0] wall time 3.5 s
+
+$ cat normal.stderr.txt
+Warning: OMEGA_MODEL_API_KEY is not set; sending requests without a key.
+[exit 0]
+
+$ python3 summarize.py normal.result.json normal.trace.json
+eval status: passed  provider: chat-completions (model stub-model, provider id call-model, endpoints 2)
+turn 1:     530 ms  answered by MAIN
+turn 2:     514 ms  answered by BACKUP
+turn 3:     516 ms  answered by MAIN
+turn 4:     509 ms  answered by BACKUP
+turn 5:     504 ms  answered by MAIN
+turn 6:     514 ms  answered by BACKUP
+[exit 0]
+
+$ cat MAIN.out BACKUP.out
+MAIN listening on 127.0.0.1:18801
+12:15:02 MAIN "GET / HTTP/1.1" 200 -
+12:15:02 MAIN REQUEST 1 received
+12:15:03 MAIN "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:03 MAIN REQUEST 2 received
+12:15:04 MAIN "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:04 MAIN REQUEST 3 received
+12:15:05 MAIN "POST /v1/chat/completions HTTP/1.1" 200 -
+BACKUP listening on 127.0.0.1:18802
+12:15:02 BACKUP "GET / HTTP/1.1" 200 -
+12:15:03 BACKUP REQUEST 1 received
+12:15:03 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:04 BACKUP REQUEST 2 received
+12:15:04 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:05 BACKUP REQUEST 3 received
+12:15:05 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+[exit 0]
+
+# 2a. WITH A BACKUP, MAIN killed BETWEEN its answers (while BACKUP is answering turn 2, MAIN idle)
+
+$ ~/Desktop/callback-course/.venv/bin/python ../stubs/model_stub.py --port 18801 --name MAIN --delay-ms 500 > MAIN.out 2>&1 &
+MAIN stub pid 42698 is up on port 18801 (each answer takes 500 ms on purpose)
+
+$ ~/Desktop/callback-course/.venv/bin/python ../stubs/model_stub.py --port 18802 --name BACKUP --delay-ms 500 > BACKUP.out 2>&1 &
+BACKUP stub pid 42707 is up on port 18802 (each answer takes 500 ms on purpose)
+
+$ ~/callback-omega/node_modules/.bin/omega eval --spec omega.agent.json --suite call.eval.json --provider chat-completions --provider-id call-model --model stub-model --base-url http://127.0.0.1:18801/v1 --base-url http://127.0.0.1:18802/v1 --trace-out with_backup_idle_kill.trace.json --json > with_backup_idle_kill.result.json 2> with_backup_idle_kill.stderr.txt &
+$ kill -9 42698   # MAIN, sent at 12:15:06, right after BACKUP logged "REQUEST 1 received"
+backup_model/run_goal2.sh: line 29: 42698 Killed: 9               $PY "$P5/stubs/model_stub.py" --port $2 --name $1 --delay-ms 500 > "$D/$1.out" 2>&1
+[exit 0] wall time 3.49 s
+
+$ cat with_backup_idle_kill.stderr.txt
+Warning: OMEGA_MODEL_API_KEY is not set; sending requests without a key.
+[exit 0]
+
+$ python3 summarize.py with_backup_idle_kill.result.json with_backup_idle_kill.trace.json
+eval status: passed  provider: chat-completions (model stub-model, provider id call-model, endpoints 2)
+turn 1:     535 ms  answered by MAIN
+turn 2:     515 ms  answered by BACKUP
+turn 3:     515 ms  answered by BACKUP
+turn 4:     507 ms  answered by BACKUP
+turn 5:     514 ms  answered by BACKUP
+turn 6:     506 ms  answered by BACKUP
+[exit 0]
+
+$ cat MAIN.out BACKUP.out
+MAIN listening on 127.0.0.1:18801
+12:15:05 MAIN "GET / HTTP/1.1" 200 -
+12:15:06 MAIN REQUEST 1 received
+12:15:06 MAIN "POST /v1/chat/completions HTTP/1.1" 200 -
+BACKUP listening on 127.0.0.1:18802
+12:15:06 BACKUP "GET / HTTP/1.1" 200 -
+12:15:06 BACKUP REQUEST 1 received
+12:15:07 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:07 BACKUP REQUEST 2 received
+12:15:07 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:07 BACKUP REQUEST 3 received
+12:15:08 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:08 BACKUP REQUEST 4 received
+12:15:08 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:08 BACKUP REQUEST 5 received
+12:15:09 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+[exit 0]
+
+# 2b. WITH A BACKUP, MAIN killed IN THE MIDDLE of an answer (it has received turn 3 and is still writing)
+
+$ ~/Desktop/callback-course/.venv/bin/python ../stubs/model_stub.py --port 18801 --name MAIN --delay-ms 500 > MAIN.out 2>&1 &
+MAIN stub pid 42809 is up on port 18801 (each answer takes 500 ms on purpose)
+
+$ ~/Desktop/callback-course/.venv/bin/python ../stubs/model_stub.py --port 18802 --name BACKUP --delay-ms 500 > BACKUP.out 2>&1 &
+BACKUP stub pid 42817 is up on port 18802 (each answer takes 500 ms on purpose)
+
+$ ~/callback-omega/node_modules/.bin/omega eval --spec omega.agent.json --suite call.eval.json --provider chat-completions --provider-id call-model --model stub-model --base-url http://127.0.0.1:18801/v1 --base-url http://127.0.0.1:18802/v1 --trace-out with_backup_midanswer_kill.trace.json --json > with_backup_midanswer_kill.result.json 2> with_backup_midanswer_kill.stderr.txt &
+$ kill -9 42809   # MAIN, sent at 12:15:11, right after MAIN logged "REQUEST 2 received"
+backup_model/run_goal2.sh: line 29: 42809 Killed: 9               $PY "$P5/stubs/model_stub.py" --port $2 --name $1 --delay-ms 500 > "$D/$1.out" 2>&1
+[exit 1] wall time 3.05 s
+
+$ cat with_backup_midanswer_kill.stderr.txt
+Warning: OMEGA_MODEL_API_KEY is not set; sending requests without a key.
+[exit 0]
+
+$ python3 summarize.py with_backup_midanswer_kill.result.json with_backup_midanswer_kill.trace.json
+eval status: errored  provider: chat-completions (model stub-model, provider id call-model, endpoints 2)
+turn 1:     532 ms  answered by MAIN
+turn 2:     512 ms  answered by BACKUP
+turn 3: NO ANSWER  (gave up after 59 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 4:     509 ms  answered by BACKUP
+turn 5:     513 ms  answered by BACKUP
+turn 6:     515 ms  answered by BACKUP
+[exit 0]
+
+$ cat MAIN.out BACKUP.out
+MAIN listening on 127.0.0.1:18801
+12:15:09 MAIN "GET / HTTP/1.1" 200 -
+12:15:09 MAIN REQUEST 1 received
+12:15:10 MAIN "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:11 MAIN REQUEST 2 received
+BACKUP listening on 127.0.0.1:18802
+12:15:09 BACKUP "GET / HTTP/1.1" 200 -
+12:15:10 BACKUP REQUEST 1 received
+12:15:11 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:11 BACKUP REQUEST 2 received
+12:15:11 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:11 BACKUP REQUEST 3 received
+12:15:12 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:12 BACKUP REQUEST 4 received
+12:15:12 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+[exit 0]
+
+# 2c. WITH A BACKUP, MAIN already dead before the call starts (nothing listens on 18801)
+
+$ ~/Desktop/callback-course/.venv/bin/python ../stubs/model_stub.py --port 18802 --name BACKUP --delay-ms 500 > BACKUP.out 2>&1 &
+BACKUP stub pid 42949 is up on port 18802 (each answer takes 500 ms on purpose)
+
+$ lsof -nP -iTCP:18801 -sTCP:LISTEN; echo '(nothing listed = MAIN is down)'
+(nothing listed = MAIN is down)
+[exit 0]
+
+$ ~/callback-omega/node_modules/.bin/omega eval --spec omega.agent.json --suite call.eval.json --provider chat-completions --provider-id call-model --model stub-model --base-url http://127.0.0.1:18801/v1 --base-url http://127.0.0.1:18802/v1 --trace-out with_backup_main_down.trace.json --json > with_backup_main_down.result.json 2> with_backup_main_down.stderr.txt &
+[exit 0] wall time 3.47 s
+
+$ cat with_backup_main_down.stderr.txt
+Warning: OMEGA_MODEL_API_KEY is not set; sending requests without a key.
+[exit 0]
+
+$ python3 summarize.py with_backup_main_down.result.json with_backup_main_down.trace.json
+eval status: passed  provider: chat-completions (model stub-model, provider id call-model, endpoints 2)
+turn 1:     536 ms  answered by BACKUP
+turn 2:     512 ms  answered by BACKUP
+turn 3:     521 ms  answered by BACKUP
+turn 4:     515 ms  answered by BACKUP
+turn 5:     515 ms  answered by BACKUP
+turn 6:     508 ms  answered by BACKUP
+[exit 0]
+
+$ cat BACKUP.out
+BACKUP listening on 127.0.0.1:18802
+12:15:12 BACKUP "GET / HTTP/1.1" 200 -
+12:15:13 BACKUP REQUEST 1 received
+12:15:13 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:13 BACKUP REQUEST 2 received
+12:15:14 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:14 BACKUP REQUEST 3 received
+12:15:14 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:14 BACKUP REQUEST 4 received
+12:15:15 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:15 BACKUP REQUEST 5 received
+12:15:15 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:15 BACKUP REQUEST 6 received
+12:15:16 BACKUP "POST /v1/chat/completions HTTP/1.1" 200 -
+[exit 0]
+
+# 3a. WITHOUT A BACKUP: only the MAIN endpoint, killed in the middle of answering turn 3
+
+$ ~/Desktop/callback-course/.venv/bin/python ../stubs/model_stub.py --port 18801 --name MAIN --delay-ms 500 > MAIN.out 2>&1 &
+MAIN stub pid 43026 is up on port 18801 (each answer takes 500 ms on purpose)
+
+$ ~/callback-omega/node_modules/.bin/omega eval --spec omega.agent.json --suite call.eval.json --provider chat-completions --provider-id call-model --model stub-model --base-url http://127.0.0.1:18801/v1 --trace-out no_backup_midanswer_kill.trace.json --json > no_backup_midanswer_kill.result.json 2> no_backup_midanswer_kill.stderr.txt &
+$ kill -9 43026   # MAIN, sent at 12:15:17, right after MAIN logged "REQUEST 3 received"
+backup_model/run_goal2.sh: line 29: 43026 Killed: 9               $PY "$P5/stubs/model_stub.py" --port $2 --name $1 --delay-ms 500 > "$D/$1.out" 2>&1
+[exit 1] wall time 1.48 s
+
+$ cat no_backup_midanswer_kill.stderr.txt
+Warning: OMEGA_MODEL_API_KEY is not set; sending requests without a key.
+[exit 0]
+
+$ python3 summarize.py no_backup_midanswer_kill.result.json no_backup_midanswer_kill.trace.json
+eval status: errored  provider: chat-completions (model stub-model, provider id call-model)
+turn 1:     527 ms  answered by MAIN
+turn 2:     512 ms  answered by MAIN
+turn 3: NO ANSWER  (gave up after 39 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 4: NO ANSWER  (gave up after 1 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 5: NO ANSWER  (gave up after 0 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 6: NO ANSWER  (gave up after 1 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+[exit 0]
+
+$ cat MAIN.out
+MAIN listening on 127.0.0.1:18801
+12:15:16 MAIN "GET / HTTP/1.1" 200 -
+12:15:16 MAIN REQUEST 1 received
+12:15:17 MAIN "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:17 MAIN REQUEST 2 received
+12:15:17 MAIN "POST /v1/chat/completions HTTP/1.1" 200 -
+12:15:17 MAIN REQUEST 3 received
+[exit 0]
+
+# 3b. WITHOUT A BACKUP: only the MAIN endpoint, and it is already down
+
+$ ~/callback-omega/node_modules/.bin/omega eval --spec omega.agent.json --suite call.eval.json --provider chat-completions --provider-id call-model --model stub-model --base-url http://127.0.0.1:18801/v1 --trace-out no_backup_main_down.trace.json --json > no_backup_main_down.result.json 2> no_backup_main_down.stderr.txt &
+[exit 1] wall time 0.34 s
+
+$ cat no_backup_main_down.stderr.txt
+Warning: OMEGA_MODEL_API_KEY is not set; sending requests without a key.
+[exit 0]
+
+$ python3 summarize.py no_backup_main_down.result.json no_backup_main_down.trace.json
+eval status: errored  provider: chat-completions (model stub-model, provider id call-model)
+turn 1: NO ANSWER  (gave up after 10 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 2: NO ANSWER  (gave up after 1 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 3: NO ANSWER  (gave up after 1 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 4: NO ANSWER  (gave up after 1 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 5: NO ANSWER  (gave up after 2 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+turn 6: NO ANSWER  (gave up after 1 ms; error reported by omega eval: 'fetch failed'; events: run.started, run.checkpointed, model.stream.failed, run.failed)
+[exit 0]
+
+# 4. Cleanup
+
+$ lsof -nP -iTCP:18801 -iTCP:18802 -sTCP:LISTEN; echo '(no listeners listed above = both ports are free)'
+(no listeners listed above = both ports are free)
+[exit 0]
+
+# Goal 2 log ended 12:15:18

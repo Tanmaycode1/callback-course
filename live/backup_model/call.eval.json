@@ -1,0 +1,16 @@
+{
+  "id": "one-phone-call",
+  "cases": [
+    {
+      "id": "call-with-six-turns",
+      "turns": [
+        { "input": "Turn 1. Brindlemere Health claims line, how can I help?" },
+        { "input": "Turn 2. Can I have the claim number?" },
+        { "input": "Turn 3. And the member ID?" },
+        { "input": "Turn 4. What is the reason code on the letter?" },
+        { "input": "Turn 5. Do you have a pre-authorisation reference?" },
+        { "input": "Turn 6. Anything else before I open the review?" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "id": "letter-reader",
+  "name": "Letter Reader",
+  "instructions": "Read the uploaded refusal letter by running the letter reader and report what it printed.",
+  "model": "letter-model",
+  "tools": [],
+  "skills": [],
+  "guardrails": [],
+  "sandbox": {
+    "mode": "local",
+    "root": ".",
+    "network": "none",
+    "timeoutMs": 60000,
+    "inheritEnv": false,
+    "commandAllowlist": [
+      "python3"
+    ]
+  }
+}
